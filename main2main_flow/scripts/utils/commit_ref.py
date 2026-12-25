@@ -34,12 +34,26 @@ def _validate_commit(label: str, value: str) -> str:
     return value.lower()
 
 
-def _tracked_files(repo: Path) -> list[Path]:
-    output = run_git(repo, "ls-files", "-z")
-    files: list[Path] = []
-    for item in output.split("\0"):
-        if item:
-            files.append(repo / item)
+RELEASE_MARKER = ".github/vllm-release-tag.commit"
+
+
+def _tracked_files(repo: Path, skipped: list | None = None) -> list[Path]:
+    # A gitlink names a separate repository. A symlink may point outside the plugin,
+    # even when Windows has checked it out as a regular file.
+    files = []
+    for entry in run_git(repo, "ls-files", "--stage", "-z").split("\0"):
+        if not entry:
+            continue
+        info, name = entry.split("\t", 1)
+        mode, _, stage = info.split()
+        if stage != "0":
+            raise ValueError(f"Unmerged file: {name}")
+        path = repo / name
+        if mode in ("160000", "120000") or path.is_symlink():
+            if skipped is not None:
+                skipped.append({"path": name, "mode": mode})
+            continue
+        files.append(path)
     return files
 
 
@@ -48,13 +62,22 @@ def _replace_in_tracked_files(
     old_commit: str,
     new_commit: str,
     dry_run: bool,
+    *,
+    inventory: dict | None = None,
 ) -> list[dict[str, int | str]]:
-    old_bytes = old_commit.encode("ascii")
+    release = inventory is not None
+    old_bytes = (old_commit.removeprefix("v") if release else old_commit).encode("ascii")
     new_bytes = new_commit.encode("ascii")
-    updated: list[dict[str, int | str]] = []
-
-    for path in _tracked_files(repo):
-        if not path.exists() or not path.is_file():
+    if not old_bytes:
+        raise ValueError("Empty search term")
+    updated = []
+    writes = {}
+    if release:
+        inventory.update(hits=[], skipped=[], search="git ls-files --stage -z + literal bytes, exclude NUL")
+    for path in _tracked_files(repo, inventory["skipped"] if release else None):
+        if not path.is_file():
+            if release:
+                raise ValueError(f"Missing tracked file: {path}")
             continue
         data = path.read_bytes()
         if b"\0" in data:
@@ -62,25 +85,61 @@ def _replace_in_tracked_files(
         count = data.count(old_bytes)
         if count == 0:
             continue
-        if not dry_run:
-            path.write_bytes(data.replace(old_bytes, new_bytes))
-        updated.append({
-            "path": str(path.relative_to(repo)),
-            "replacements": count,
-        })
+        if not release:
+            if not dry_run:
+                path.write_bytes(data.replace(old_bytes, new_bytes))
+            updated.append({"path": str(path.relative_to(repo)), "replacements": count})
+            continue
 
+        name = path.relative_to(repo).as_posix()
+        marker = name == RELEASE_MARKER
+        build_file = path.parent == repo and path.name.startswith("Dockerfile")
+        old_tag = old_commit.encode("ascii")
+        if marker and data.strip() != old_tag:
+            raise ValueError("Release marker changed after detection")
+        replacements = 0
+        lines = data.split(b"\n")
+        for number, line in enumerate(lines, 1):
+            if old_bytes not in line:
+                continue
+            default = build_file and line.removesuffix(b"\r") == b"ARG VLLM_TAG=" + old_tag
+            if marker or default:
+                lines[number - 1] = line.replace(old_tag, new_bytes, 1)
+                replacements += 1
+                decision = "update_marker" if marker else "update_build_default"
+            elif build_file or name.startswith("tests/") or not name.endswith(".py"):
+                decision = "review_only"
+            else:
+                decision = "compare_sources" if b"vllm_version_is" in line else "review_only"
+            for match in re.finditer(re.escape(old_bytes), line):
+                inventory["hits"].append(dict(path=name, line=number, byte_column=match.start() + 1,
+                                              text=line.decode("utf8", "replace").rstrip(), decision=decision))
+        if replacements:
+            writes[name] = (data, b"\n".join(lines), replacements)
+    if release:
+        hits = inventory["hits"]
+        inventory.update(occurrences=len(hits), files=len({h["path"] for h in hits}),
+                         other_occurrences=sum(h["path"] != RELEASE_MARKER for h in hits))
+        if not dry_run:
+            if RELEASE_MARKER not in writes:
+                raise ValueError("Missing tracked release marker")
+            for name, (before, after, replacements) in writes.items():
+                path = repo / name
+                if path.is_symlink() or path.read_bytes() != before:
+                    raise ValueError(f"File changed during scan: {name}")
+                path.write_bytes(after)
+                updated.append({"path": name, "replacements": replacements})
     return updated
 
 
-def run_update(ascend_path: Path, old_commit: str, new_commit: str) -> dict:
-    """Replace old_commit with new_commit across all tracked files in ascend_path.
-
-    Returns a dict with files_updated and replacement_count.
-    Raises ValueError if old_commit is not found in any tracked file.
-    """
-    old_commit = old_commit.lower()
-    new_commit = new_commit.lower()
-    updated = _replace_in_tracked_files(ascend_path, old_commit, new_commit, dry_run=False)
+def run_update(ascend_path: Path, old_commit: str, new_commit: str, *,
+               inventory: dict | None = None) -> dict:
+    """Update a development pin everywhere, or only the release marker and exact top-level Dockerfile* defaults."""
+    if inventory is None:
+        old_commit = old_commit.lower()
+        new_commit = new_commit.lower()
+    updated = _replace_in_tracked_files(ascend_path, old_commit, new_commit, dry_run=False,
+                                        inventory=inventory)
     if not updated:
         raise ValueError(
             f"old commit {old_commit} not found in any tracked file in {ascend_path}"

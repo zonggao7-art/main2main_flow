@@ -475,10 +475,13 @@ def render_run_summary(state: Any, pr_url: str = "",
             else:
                 e2e_cell = "".join(_round_glyph(view["rounds"][r])
                                    for r in sorted(view["rounds"])) or "—"
+        outcome = _outcome(view, index, done)
+        if steps[index].get("release") and status.get("error") and not view["attempted"]:
+            outcome = "stopped before validation"
         lines.append(
             f"| {index + 1} | `{view['start'][:8]}..{view['end'][:8]}` "
             f"| {view['commits']} | {pre_cell} | {e2e_cell} "
-            f"| {_outcome(view, index, done)} |")
+            f"| {outcome} |")
     lines.append("")
 
     for view in views:
@@ -497,6 +500,18 @@ def emit_run_summary(state: Any, pr_url: str = "", pr_note: str = "") -> None:
     """
     try:
         text = render_run_summary(state, pr_url=pr_url, pr_note=pr_note)
+        if getattr(state, "baseline_rebase", {}).get("mode") == "skipped_release":
+            release = getattr(state, "release_plan", {})
+            text += (f"\nRelease: {release.get('old_tag', '?')} → {release.get('target_tag', '?')} · "
+                     f"fixed development commit: {state.base_commit} · baseline rebase skipped to preserve the development pin.\n")
+            for step in getattr(state, "steps", []):
+                if step.get("release_files"):
+                    text += "\nRelease marker preview (temporary checkout):\n"
+                    for name in step["release_files"]:
+                        text += f"- {json.dumps(name, ensure_ascii=False)}\n"
+            status = _read_json(WORKSPACE_DIR / FINAL_STATUS_FILE) or {}
+            if status.get("error"):
+                text += f"\n{status['error']}\n"
     except Exception as exc:  # noqa: BLE001 — never kill the run here
         ts_print(f"[run-summary] WARNING render failed: {exc!r}")
         return

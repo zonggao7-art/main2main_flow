@@ -14,6 +14,7 @@ Side-effects:
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -88,3 +89,42 @@ def detect(
     }
 
     return result, conf["base_commit"] != target
+
+_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:rc(0|[1-9][0-9]*))?")
+
+
+def _release_key(tag: str):
+    match = _TAG.fullmatch(tag)
+    if not match:
+        raise ValueError(f"Invalid release tag: {tag!r}")
+    major, minor, patch, rc = match.groups()
+    return int(major), int(minor), int(patch), rc is None, int(rc or 0)
+
+
+def detect_release(vllm: Path, ascend: Path, requested: str, include_rc: bool) -> dict:
+    """Query origin without changing local refs. Prefer peeled annotated tags."""
+    conf = _extract_from_conf_py(ascend)
+    base = conf["base_commit"] or ""
+    if not re.fullmatch("[a-f0-9]{40}", base):
+        raise ValueError("Missing or malformed verified development commit")
+    old = (ascend / ".github/vllm-release-tag.commit").read_text(encoding="utf8").strip()
+    old_key = _release_key(old)
+    if requested and _release_key(requested) < old_key:
+        raise ValueError("Release downgrade refused")
+    try:
+        output = subprocess.run(["git", "ls-remote", "--tags", "origin", "v*"], cwd=vllm,
+                                timeout=60, check=True, capture_output=True).stdout.decode("utf8", "replace")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Cannot query upstream release tags from origin") from exc
+    refs = {}
+    for line in output.splitlines():
+        sha, ref = line.split("\t")
+        if not re.fullmatch("[a-f0-9]{40}", sha) or not ref.startswith("refs/tags/"):
+            raise ValueError("Invalid upstream tag response")
+        refs[ref.removeprefix("refs/tags/")] = sha
+    if old not in refs or (requested and requested not in refs):
+        raise ValueError(f"Upstream tag missing: {old if old not in refs else requested}")
+    candidates = [t for t in refs if _TAG.fullmatch(t) and (include_rc or "rc" not in t)]
+    target = requested or max([old, *candidates], key=_release_key)
+    return dict(base_commit=base, old_tag=old, old_commit=refs.get(old + "^{}", refs[old]),
+                target_tag=target, release_commit=refs.get(target + "^{}", refs[target]))

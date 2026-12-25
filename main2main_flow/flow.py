@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import traceback
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -24,10 +25,10 @@ from main2main_flow.scripts.agent.opencode_adapter import (
     AdaptResult, prepare_reasoning, run_opencode_adapter, run_opencode_review)
 from main2main_flow.scripts.utils import ci_config_guard
 from main2main_flow.scripts.utils.baseline_rebase import rebase_baseline
-from main2main_flow.scripts.utils.detect_commits import detect
+from main2main_flow.scripts.utils.detect_commits import _extract_from_conf_py, detect, detect_release
 from main2main_flow.scripts.utils.e2e_recurrence import (
     E2EHistory, ordinary_failure as _ordinary_e2e_failure)
-from main2main_flow.scripts.utils.plan_steps import emit_plan_summary, run_plan
+from main2main_flow.scripts.utils.plan_steps import _make_step, emit_plan_summary, run_plan
 from main2main_flow.scripts.utils.pre_ci_check import (compute_base_broken_imports,
                                                        compute_base_mypy_issues,
                                                        reset_base_snapshots,
@@ -56,13 +57,13 @@ from main2main_flow.scripts.utils.extended_e2e import (
     prune_fixed_set,
     resolve_extended_cases,
 )
-from main2main_flow.scripts.utils.commit_ref import run_update
+from main2main_flow.scripts.utils.commit_ref import RELEASE_MARKER, run_update
 from main2main_flow.scripts.utils.final_quality_gate import (
     failed_scope_from, run_final_quality_gate)
 from main2main_flow.scripts.utils.ut_check import compute_base_ut_baseline
 from main2main_flow.scripts.utils.utils import (
     UpgradeCompleted, UpgradeFailed, UpgradePartial,
-    HasCommit, HasNoCommit, resolve_path, WORKSPACE_DIR, DETECT_FILE, STEPS_FILE, FINAL_SUMMARY_FILE, FINAL_TARGET_PATCH_FILE,
+    HasCommit, HasNoCommit, resolve_path, WORKSPACE_DIR, DETECT_FILE, RELEASE_INVENTORY_FILE, STEPS_FILE, FINAL_SUMMARY_FILE, FINAL_TARGET_PATCH_FILE,
     STEPS_DIR, VLLM_GIT_PATCH_FILE, VLLM_GIT_CHANGED_FILES, PRE_CI_CHECK_FILE,
     PRE_CI_TREE_EVENTS_FILE,
     EACH_STEP_SUMMARY_FILE, EACH_STEP_TARGET_PATCH_FILE, EACH_STEP_CODE_STRUCTURE_GUIDE_FILE, ADAPTER_QA_FILE,
@@ -797,6 +798,10 @@ class Main2MainState(BaseModel):
 
     steps: list = []
     release_tag: str = ""
+    release_only: bool = False
+    target_release: str = ""
+    include_rc: bool = False
+    release_plan: dict = {}
 
     # Git worktree of the pinned release tag (from vllm-ascend's
     # .github/vllm-release-tag.commit), created in initialize.  Enables the
@@ -884,6 +889,7 @@ class Main2MainFlow:
         self.state = Main2MainState(**kwargs)
         self._kickoff_ascend_ref = ""
         self._e2e_history: E2EHistory | None = None
+        self._initial_state: Main2MainState | None = None
         # Set by _final_quality_gate on failure: {kind, detail,
         # failed_checks, failed_ut_nodes}.  Empty when the gate passed.
         self._gate_failure: dict = {}
@@ -1305,6 +1311,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         pr_note = ""
         crash = ""
         try:
+            # Do not treat a previous run's detected target or completed steps as inputs.
+            if self._initial_state is None:
+                self._initial_state = self.state.model_copy(deep=True)
+            else:
+                self.state = self._initial_state.model_copy(deep=True)
+                self._gate_failure = {}
             if inputs:
                 for k, v in inputs.items():
                     setattr(self.state, k, v)
@@ -1402,6 +1414,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 "new_commit": (self.state.target_commit
                                or self.state.cur_vllm_commit),
                 "error": crash,
+                **({"release": self.state.release_plan} if self.state.release_plan else {}),
             }
             if self.state.step_e2e_tolerated:
                 status_json["step_e2e_tolerated"] = self.state.step_e2e_tolerated
@@ -1474,6 +1487,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         vllm_branch = run_git(self.state.vllm_path, "branch", "--show-current").strip()
         self.state.original_vllm_ref = vllm_branch or run_git(self.state.vllm_path, "rev-parse", "HEAD").strip()
 
+        if self.state.target_release or self.state.include_rc:
+            self.state.release_only = True
+        if self.state.release_only and self.state.target_commit:
+            raise ValueError("Release-only mode requires a fixed development commit")
+
+    def _prepare_runtime(self):
         # Fix pre-commit hook permissions: git doesn't track +x, so gitleaks.sh
         # is not executable after checkout, causing spurious format.sh failures.
         gitleaks_script = Path(self.state.vllm_ascend_path) / ".github/workflows/scripts/gitleaks.sh"
@@ -1740,70 +1759,64 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             ts_print(f"[init] baseline rebase: {result.mode} "
                      f"(pin {result.resolved_pin[:12] or '-'})")
 
-    def _prepare_release_worktree(self) -> None:
-        """Worktree of the pinned release tag for dual-lane validation.
-
-        Reads the raw tag from vllm-ascend's tag file directly — NOT
-        state.release_tag, which is set later, in
-        analyze_commit_and_plan_step.  Two tag forms are needed: the raw
-        "v0.28.0" for git, and lstrip("v") for the VLLM_VERSION env
-        (ut_check sets it; detect_commits strips the same way).
-        """
-        self.state.vllm_release_path = ""
-        try:
-            ascend_repo = Path(self.state.vllm_ascend_path)
-            tag_file = ascend_repo / ".github" / "vllm-release-tag.commit"
-            if not tag_file.exists():
-                ts_print("[init] no vllm-release-tag.commit — release-lane "
-                         "checks skipped")
-                return
-            raw_tag = tag_file.read_text(encoding="utf-8").strip()
-            if not raw_tag:
-                ts_print("[init] empty vllm-release-tag.commit — "
-                         "release-lane checks skipped")
-                return
-            vllm_repo = Path(self.state.vllm_path)
-            release_worktree = WORKSPACE_DIR / "repos" / "vllm-release"
-            if release_worktree.exists():
-                shutil.rmtree(release_worktree)
-            # Fetch the tag if not present (depth 1 keeps it fast).  The
-            # clone typically has neither the release tag nor the commit
-            # it points to.
-            subprocess.run(
-                ["git", "fetch", "--depth", "1", "origin",
-                 f"refs/tags/{raw_tag}:refs/tags/{raw_tag}"],
-                cwd=str(vllm_repo), capture_output=True, text=True,
-                timeout=300,
-            )
-            subprocess.run(
-                ["git", "worktree", "add", "-f", "--detach",
-                 str(release_worktree), raw_tag],
-                cwd=str(vllm_repo), capture_output=True, text=True,
-                timeout=120, check=True,
-            )
-            self.state.vllm_release_path = str(release_worktree)
-            ts_print(f"\n[init] vllm release worktree at {release_worktree} "
-                     f"({raw_tag}) for dual-lane validation")
-        except (subprocess.CalledProcessError, OSError) as e:
+    def _prepare_release_worktree(self, tag=None, destination=None, expected=None, repo=None):
+        """Ordinary runs tolerate a missing lane. A pinned checkout must match its commit."""
+        repo = Path(repo or self.state.vllm_path).resolve()
+        if not expected:
             self.state.vllm_release_path = ""
-            ts_print(f"[init] WARNING vllm release worktree failed ({e}) — "
-                     "release-lane checks will self-skip")
+            marker = Path(self.state.vllm_ascend_path) / RELEASE_MARKER
+            tag = marker.read_text(encoding="utf8").strip() if marker.exists() else ""
+            if not tag:
+                ts_print("[init] no pinned release tag — release checks skipped")
+                return
+        tree = destination or WORKSPACE_DIR / "repos" / "vllm-release"
+        if tree.exists():
+            if expected:
+                raise FileExistsError(tree)
+            shutil.rmtree(tree)
+        try:
+            ref = f"refs/tags/{tag}" if tag else expected
+            # Fetch by tag into FETCH_HEAD, never force-move a user's tag.
+            if tag or subprocess.run(["git", "cat-file", "-e", expected + "^{commit}"],
+                                     cwd=repo, capture_output=True).returncode:
+                spec = ref if expected else f"{ref}:{ref}"
+                # A depth limit can truncate a shared development checkout's history.
+                options = ["--no-tags"] if expected else ["--depth", "1"]
+                subprocess.run(["git", "fetch", *options, "origin", spec],
+                               cwd=str(repo), capture_output=True, timeout=300, check=bool(expected))
+                if expected and run_git(repo, "rev-parse", "FETCH_HEAD^{commit}").strip() != expected:
+                    raise ValueError(f"Upstream reference changed after detection: {ref}")
+            subprocess.run(["git", "worktree", "add", "-f", "--detach", str(tree), expected or tag],
+                           cwd=str(repo), capture_output=True, timeout=120, check=True)
+            if expected:
+                if run_git(tree, "rev-parse", "HEAD").strip() != expected:
+                    raise ValueError(f"Incorrect checkout for {ref}")
+            else:
+                self.state.vllm_release_path = str(tree)
+            ts_print(f"[init] prepared {tree} at {ref}")
+            return tree
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            if expected:
+                if tree.exists():
+                    self._cleanup_release_worktree(tree, repo)
+                if isinstance(exc, ValueError):
+                    raise
+                raise RuntimeError(f"Cannot prepare {ref} ({type(exc).__name__})") from None
+            ts_print("[init] release worktree unavailable — release checks skipped")
 
-    def _cleanup_release_worktree(self) -> None:
-        """Remove the vllm release worktree created in initialize."""
-        if not self.state.vllm_release_path:
+    def _cleanup_release_worktree(self, destination=None, repo=None):
+        tree = destination or self.state.vllm_release_path
+        if not tree:
             return
         try:
-            subprocess.run(
-                ["git", "worktree", "remove", "-f",
-                 self.state.vllm_release_path],
-                cwd=self.state.vllm_path, capture_output=True, text=True,
-                timeout=60,
-            )
-            ts_print("[init] removed vllm release worktree")
-        except (subprocess.CalledProcessError, OSError) as e:
-            ts_print(f"[init] WARNING failed to remove release worktree: {e}")
-        self.state.vllm_release_path = ""
+            subprocess.run(["git", "worktree", "remove", "-f", str(tree)],
+                           cwd=repo or self.state.vllm_path, capture_output=True, timeout=60, check=True)
+        except (subprocess.SubprocessError, OSError) as exc:
+            if destination:
+                raise RuntimeError(f"Cannot remove temporary checkout: {tree}") from None
+            ts_print(f"[init] WARNING failed to remove release worktree: {exc}")
+        if not destination:
+            self.state.vllm_release_path = ""
 
     def _release_gate_path(self) -> str | None:
         """Release worktree path for the dual-lane checks, or None.
@@ -1828,7 +1841,31 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # generate detect.json in workspace
         result, has_commit = detect(vllm_path, vllm_ascend_path,
                                     self.state.target_commit or None)
-        self.state.release_tag = result.get("compat_tag") or ""
+        if self.state.release_only or (not self.state.target_commit and result["base_commit"] == result["target_commit"]):
+            self.state.base_commit = self.state.target_commit = result["base_commit"]
+            self.state.release_plan = {
+                "base_commit": self.state.base_commit,
+                "old_tag": "v" + result["compat_tag"] if result.get("compat_tag") else "missing",
+                "target_tag": self.state.target_release or "automatic (unresolved)",
+            }
+            self.state.baseline_rebase = {"mode": "skipped_release"}
+            if not result.get("compat_tag"):
+                raise ValueError("Missing or empty .github/vllm-release-tag.commit")
+            self.state.release_plan = detect_release(
+                vllm_path, vllm_ascend_path, self.state.target_release, self.state.include_rc)
+            release = self.state.release_plan
+            if release["base_commit"] != result["base_commit"] or release["old_tag"][1:] != result["compat_tag"]:
+                raise ValueError("Plugin pins changed during release detection")
+            result.update(target_commit=result["base_commit"], release=release)
+            has_commit = release["old_tag"] != release["target_tag"]
+            ts_print("[release] " + json.dumps(release, sort_keys=True))
+        elif self.state.original_vllm_ref:
+            # initialize() resolved a real checkout. Re-read pins after a possible rebase.
+            self._prepare_runtime()
+            if self.state.baseline_rebase:
+                result, has_commit = detect(vllm_path, vllm_ascend_path, self.state.target_commit or None)
+        self.state.release_tag = (self.state.release_plan["target_tag"][1:] if self.state.release_plan
+                                  else result.get("compat_tag") or "")
         self.state.base_commit = result.get("base_commit", "")
         self.state.target_commit = result["target_commit"]
         self.state.interface_report = ""
@@ -1845,14 +1882,17 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         if not has_commit:
             return HasNoCommit
 
-        # The existing kickoff job owns detection too. This is deliberately
-        # outside adaptation/QA retry loops and uses the exact detected range.
-        self._scan_interface_report(vllm_path, vllm_ascend_path)
-
-        # generate steps.json in workspace
-        plan = run_plan(vllm_path, result["base_commit"], result["target_commit"],
-                        vllm_report_path=Path(self.state.vllm_report_path) if self.state.vllm_report_path else None,
-                        ascend_path=Path(self.state.vllm_ascend_path))
+        if self.state.release_plan:
+            # A release changes no development commits. The shared step loop still
+            # has one adaptation to perform and must not infer a no-op from that.
+            step = _make_step(1, [], self.state.base_commit, 0, 0, True)
+            step.update(upstream_patch="", changed_files="", release=self.state.release_plan)
+            plan = {"steps": [step], "total_commits": 0}
+        else:
+            self._scan_interface_report(vllm_path, vllm_ascend_path)
+            plan = run_plan(vllm_path, result["base_commit"], result["target_commit"],
+                            vllm_report_path=Path(self.state.vllm_report_path) if self.state.vllm_report_path else None,
+                            ascend_path=vllm_ascend_path)
         self.state.steps = plan["steps"]
         self.state.total_steps = len(plan["steps"])
 
@@ -1892,7 +1932,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # at the true kickoff (no step completed, first attempt) is the
         # pairing vllm@base + ascend@kickoff — later, the tree belongs to
         # the steps in flight and must not be repositioned.
-        if self.state.current_step == 0 and self.state.retry_count == 0:
+        if not self.state.release_plan and self.state.current_step == 0 and self.state.retry_count == 0:
             try:
                 run_git(vllm_path, "checkout", self.state.base_commit)
                 compute_base_ut_baseline(vllm_ascend_path, vllm_path)
@@ -1908,6 +1948,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         return HasCommit
 
     def has_no_commit(self):
+        if self.state.release_plan:
+            status = dict(status="no_change", steps_completed=0, steps_total=0,
+                          old_commit=self.state.base_commit, new_commit=self.state.target_commit,
+                          reached_commit=self.state.base_commit, release=self.state.release_plan)
+            (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
         ts_print("[done] 仓库已同步，无需适配，流程结束。")
 
     def process_steps(self):
@@ -3979,6 +4024,56 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         step = self.state.steps[self.state.current_step]
         step_id = step["id"]
         step_dir = WORKSPACE_DIR / STEPS_DIR / step_id
+
+        if self.state.release_plan:
+            plan = self.state.release_plan
+            plugin = Path(self.state.vllm_ascend_path).resolve()
+            upstream = Path(self.state.vllm_path).resolve()
+            report = step_dir / RELEASE_INVENTORY_FILE
+            record = dict(plan=plan, plugin_path=str(plugin), sources={}, status="failed")
+            try:
+                head = run_git(plugin, "rev-parse", "HEAD").strip()
+                dirty = run_git(plugin, "status", "--porcelain")
+                record.update(plugin_commit=head, dirty=bool(dirty))
+                if run_git(plugin, "status", "--porcelain", "--untracked-files=no"):
+                    raise ValueError("Tracked plugin changes: use a clean checkout")
+                with ExitStack() as cleanup:
+                    for name, repo, tag, commit in (
+                        ("main", upstream, None, plan["base_commit"]),
+                        ("old", upstream, plan["old_tag"], plan["old_commit"]),
+                        ("new", upstream, plan["target_tag"], plan["release_commit"]),
+                        ("plugin", plugin, None, head),
+                    ):
+                        tree = self._prepare_release_worktree(tag, step_dir / name, commit, repo)
+                        cleanup.callback(self._cleanup_release_worktree, tree, repo)
+                        record["sources"][name] = dict(path=str(tree), commit=commit)
+                    # Only the detached plugin copy is writable. The original checkout
+                    # remains usable when an incomplete adaptation must be retried.
+                    target = step_dir / "plugin"
+                    pins = _extract_from_conf_py(target)
+                    if pins["base_commit"] != plan["base_commit"] or pins["compat_tag"] != plan["old_tag"][1:]:
+                        raise ValueError("Plugin pins changed after detection")
+                    pin_file = target / ".github/vllm-main-verified.commit"
+                    if not pin_file.exists():
+                        pin_file = target / "docs/source/conf.py"
+                    original = pin_file.read_bytes()
+                    record["update"] = run_update(target, plan["old_tag"], plan["target_tag"],
+                                                  inventory=record)
+                    if pin_file.read_bytes() != original or (target / RELEASE_MARKER).read_text(
+                            encoding="utf8").strip() != plan["target_tag"]:
+                        raise ValueError("Incorrect plugin pins after release update")
+                    if run_git(plugin, "rev-parse", "HEAD").strip() != head or run_git(
+                            plugin, "status", "--porcelain", "--untracked-files=no"):
+                        raise ValueError("Plugin changed while preparing release")
+                    self._capture_step_patch(str(target), step_dir, step_id)
+                record["status"] = "preview_only"
+                step["release_files"] = record["update"]["files_updated"]
+            except BaseException as exc:
+                record["error"] = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+                raise
+            finally:
+                report.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf8")
+            raise RuntimeError("Release upgrade not validated: marker preview only, AI adaptation pending")
 
         # Skip opencode adaptation when upstream_patch is empty (no vllm/ code
         # changes in this step) — but ONLY on the first attempt (retry_count==0).

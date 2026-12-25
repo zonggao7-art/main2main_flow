@@ -51,6 +51,7 @@ INTERFACE_REPORT_FILES = (
     "main2main-all-findings.csv",
 )
 DETECT_FILE = "detect.json"
+RELEASE_INVENTORY_FILE = "release_inventory.json"
 STEPS_FILE = "steps.json"
 STEPS_DIR = "steps"
 VLLM_GIT_PATCH_FILE = "upstream.patch"

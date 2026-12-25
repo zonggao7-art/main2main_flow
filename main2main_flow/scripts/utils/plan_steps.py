@@ -267,7 +267,7 @@ def _make_step(index: int, commits: list[dict[str, str]], start: str,
         "commits": list(commits),
         "commit_count": len(commits),
         "start_commit": start,
-        "end_commit": commits[-1]["sha"],
+        "end_commit": commits[-1]["sha"] if commits else start,
         "affected_commits": affected_commits,
         "vllm_changed_lines": vllm_lines,
         "effective_lines": effective_lines,
@@ -440,7 +440,7 @@ def emit_plan_summary(plan: dict[str, Any]) -> None:
     ]
     for step in steps:
         dates = sorted({c.get("date", "") for c in step["commits"]})
-        span = dates[0] if len(dates) == 1 else f"{dates[0]}..{dates[-1]}"
+        span = dates[0] if len(dates) == 1 else f"{dates[0]}..{dates[-1]}" if dates else "—"
         lines.append(
             f"| {step['index']} | {step['commit_count']} | {span} | "
             f"{step['effective_lines']} | "
