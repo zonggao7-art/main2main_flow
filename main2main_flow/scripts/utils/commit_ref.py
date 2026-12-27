@@ -95,7 +95,7 @@ def _replace_in_tracked_files(
         marker = name == RELEASE_MARKER
         build_file = path.parent == repo and path.name.startswith("Dockerfile")
         old_tag = old_commit.encode("ascii")
-        if marker and data.strip() != old_tag:
+        if marker and not dry_run and data.strip() != old_tag:
             raise ValueError("Release marker changed after detection")
         replacements = 0
         lines = data.split(b"\n")

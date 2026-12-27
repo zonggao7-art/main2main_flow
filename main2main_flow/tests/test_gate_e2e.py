@@ -437,6 +437,37 @@ def test_tolerance_flag_parsing(monkeypatch):
     assert flow_mod._gate_e2e_tolerance_limit() == 2
 
 
+def test_tag_gate_combines_step_and_extended_cases_and_rejects_missing_results(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[CASE_B, CASE_C])
+    f.state.release_validation = {"status": "incomplete"}
+    monkeypatch.setattr(f, "_release_lane_probe", lambda *args: (True, ""))
+    monkeypatch.setattr(flow_mod, "_resolve_test_cases", lambda: [CASE_A, CASE_B])
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result(dict([_suite(CASE_A, "passed", 0), _suite(CASE_B, "passed", 0)]))])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert calls[0]["test_cases"] == [CASE_A, CASE_B, CASE_C]
+    assert out["status"] == "incomplete"
+    assert f.state.release_validation["suites"][0]["outcomes"][CASE_C] == "not run"
+
+
+def test_tag_gate_never_inherits_main_tolerance(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[], diff_files=f"{OWN_FILE}\n")
+    f.state.release_validation = {"status": "incomplete"}
+    # Even an exact match on the commit-upgrade baseline cannot skip Tag repair.
+    f._e2e_history = SimpleNamespace(matches_baseline=lambda suites, failed: failed == [CASE_A])
+    monkeypatch.setattr(f, "_release_lane_probe", lambda *args: (True, ""))
+    monkeypatch.setattr(flow_mod, "_resolve_test_cases", lambda: [CASE_A])
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "0")
+    _triage(monkeypatch, f, [OWN_FILE])
+    calls = _script_run_tests(monkeypatch, f, [_rt_result(dict([_suite(CASE_A)]))])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert len(calls) == 2
+    assert out["status"] == "exhausted"
+    assert "baseline_matches" not in out
+    assert not out.get("tolerated")
+
+
 def test_gate_rechecks_deferred_cases_with_one_shared_limit(monkeypatch, tmp_path):
     f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[CASE_B, CASE_C])
     f.state.last_step_e2e_passed = True

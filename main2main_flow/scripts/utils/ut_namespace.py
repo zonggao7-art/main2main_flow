@@ -25,7 +25,9 @@ without touching the tests.
 """
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 import os
 import sys
 import types
@@ -96,3 +98,37 @@ def _install_log_handler_guard() -> None:
 def pytest_configure(config) -> None:  # noqa: ARG001
     _register_ascend_top_level_packages()
     _install_log_handler_guard()
+
+def pytest_collection_finish(session):
+    """Capture imports in the actual pytest process, after CPU conftest setup."""
+    if not os.environ.get("MAIN2MAIN_UT_LANE_REPORT"):
+        return
+    info = session._m2m_imports = {}
+    try:
+        import vllm
+        import vllm_ascend
+        info.update(vllm_file=str(Path(vllm.__file__).resolve()),
+                    plugin_file=str(Path(vllm_ascend.__file__).resolve()),
+                    version=str(vllm.__version__), override=os.getenv("VLLM_VERSION", ""))
+    except Exception as exc:
+        info["import_error"] = f"{type(exc).__name__}: {exc}"
+
+
+def pytest_sessionfinish(session, exitstatus):
+    path = os.getenv("MAIN2MAIN_UT_LANE_REPORT")
+    if not path:
+        return
+    stats = session.config.pluginmanager.get_plugin("terminalreporter").stats
+    info = getattr(session, "_m2m_imports", {})
+    info.update({key: len(stats.get(key, [])) for key in
+                 ("passed", "failed", "skipped", "error", "deselected", "xfailed", "xpassed")})
+    # The terminal summary truncates long messages. Preserve the actual exception
+    # for comparisons against the same node on the original plugin.
+    info["errors"] = {
+        r.nodeid: str(getattr(getattr(r.longrepr, "reprcrash", None), "message", r.longrepr))
+        for key in ("failed", "error") for r in stats.get(key, [])
+    }
+    info["not_run"] = sorted({item.nodeid for item in session.items} -
+                             {r.nodeid for key in ("passed", "failed", "skipped", "error", "xfailed", "xpassed")
+                              for r in stats.get(key, [])})
+    Path(path).write_text(json.dumps(info), encoding="utf8")

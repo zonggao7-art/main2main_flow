@@ -167,11 +167,15 @@ def test_discover_skips_recently_pushed_newest_without_fallback(monkeypatch):
     assert refreshed == [2]
 
 
-def test_discover_skips_ineligible_newest_and_uses_next_eligible(monkeypatch):
+@pytest.mark.parametrize("newest", [
+    pull(user={"login": "zhao-stack"}),
+    pull(head={**pull()["head"], "ref": "update/main2main-release-20261226-123456"}),
+])
+def test_discover_skips_ineligible_newest_and_uses_next_eligible(monkeypatch, newest):
     pages = [{"items": [{"number": 4}, {"number": 5}]}]
     pulls = {
         4: pull(),
-        5: pull(user={"login": "zhao-stack"}),
+        5: newest,
     }
     refreshed: list[int] = []
 

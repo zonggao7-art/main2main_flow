@@ -349,6 +349,16 @@ def test_long_check_names_get_distinct_logs(monkeypatch, tmp_path):
     assert len(logs) == 2 and logs[0] != logs[1]
 
 
+def test_release_ci_records_failure_without_repair(monkeypatch, tmp_path):
+    h = _Harness([_pr()], {H1: [[_check(RELEASE_LEG), _check(MAIN_LEG, "skipped")]]})
+    h.install(monkeypatch, tmp_path)
+    result = _watch(tmp_path, observe_only=True)
+    assert result["status"] == "needs-review" and not result["actions"]
+    saved = tmp_path / mon.PR_CI_WATCH_DIR / "round-0" / "checks.json"
+    assert {c["conclusion"] for c in json.loads(saved.read_text())} == {"failure", "skipped"}
+    assert not h.adapter_payloads and not h.pushes and not h.baselines
+
+
 def test_green_round0_no_actions(monkeypatch, tmp_path):
     h = _Harness([_pr()], {H1: [[_ok("E2E / pre-commit"), _ok(RELEASE_LEG)]]})
     h.install(monkeypatch, tmp_path)

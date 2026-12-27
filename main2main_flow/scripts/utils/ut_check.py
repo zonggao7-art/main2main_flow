@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from main2main_flow.scripts.utils.utils import (
-    WORKSPACE_DIR,
+    UT_ARGUMENTS_SUFFIX, UT_LANE_SUFFIX, WORKSPACE_DIR, run_git,
     pip_install_with_fallback,
     ts_print,
 )
@@ -130,7 +130,7 @@ def _collect_cpu_ut_files(repo: Path) -> list[str]:
             dirs.remove("__pycache__")
         for f in sorted(fnames):
             if f.startswith("test_") and f.endswith(".py"):
-                rel = os.path.relpath(os.path.join(root, f), str(repo))
+                rel = (Path(root) / f).relative_to(repo).as_posix()
                 if skip_tests and rel in skip_tests:
                     continue
                 if npu_patterns:
@@ -721,7 +721,7 @@ def _restore_build_info(info: Path | None, original: str | None) -> None:
 
 
 def _build_ut_env(repo: Path, vllm_path: str | Path,
-                  fake_bin_dir: Path) -> dict:
+                  fake_bin_dir: Path, *, release_upgrade: bool = False) -> dict:
     """Env replicating CI's CPU-UT lane: pure CPU, mocked NPU, offline hub.
 
     The flow repo root is appended to PYTHONPATH so the ut_namespace
@@ -750,7 +750,12 @@ def _build_ut_env(repo: Path, vllm_path: str | Path,
     if existing:
         parts.append(existing)
     parts.append(flow_root)
-    env["PYTHONPATH"] = ":".join(parts)
+    sep = os.pathsep if release_upgrade else ":"
+    env["PYTHONPATH"] = sep.join(parts)
+    env.pop("MAIN2MAIN_UT_LANE_REPORT", None)
+    if release_upgrade:
+        env.pop("VLLM_VERSION", None)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
     env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     # Upstream CI runs the pytest CONSOLE script, whose sys.path[0] is the
@@ -767,7 +772,7 @@ def _build_ut_env(repo: Path, vllm_path: str | Path,
     # non_directory_raises) instead of retrying network timeouts.
     env["HF_HUB_OFFLINE"] = "1"
     env["VLLM_USE_MODELSCOPE"] = "True"
-    env["PATH"] = f"{fake_bin_dir}:{env.get('PATH', '')}"
+    env["PATH"] = f"{fake_bin_dir}{sep}{env.get('PATH', '')}"
     # Hide NPU so platform detection sees pure CPU — matches
     # PR CI cpu-0.  fake npu-smi still mocks conftest, but
     # torch_npu's runtime sees no visible devices.
@@ -1448,7 +1453,12 @@ def _run_batch_job(job: dict) -> dict:
     bug (run 48621545587).
     """
     env = _build_ut_env(job["repo"], Path(job["vllm_tree"]),
-                        job["fake_bin_dir"])
+                        job["fake_bin_dir"], release_upgrade=job.get("release_upgrade", False))
+    report = Path(str(job["part_path"]) + UT_LANE_SUFFIX)
+    if job.get("release_upgrade"):
+        report.unlink(missing_ok=True)
+        env["MAIN2MAIN_UT_LANE_REPORT"] = str(report.resolve())
+        env["PYTEST_ADDOPTS"] = "-p no:cacheprovider"
     if job["vllm_version"]:
         # A raw git worktree has no installed vllm metadata, so
         # vllm_ascend.utils.vllm_version_is cannot infer the lane from
@@ -1461,6 +1471,16 @@ def _run_batch_job(job: dict) -> dict:
         for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS",
                     "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
             env[key] = "1"
+    targets = job["targets"]
+    arguments = None
+    if job.get("release_upgrade") and os.name == "nt" and len(subprocess.list2cmdline(targets)) > 30000:
+        # Use pytest's argument file without changing selection, order or process count.
+        if any("\n" in target or "\r" in target for target in targets):
+            raise ValueError("Invalid multiline pytest target")
+        arguments = Path(str(job["part_path"]) + UT_ARGUMENTS_SUFFIX).resolve()
+        arguments.write_text("\n".join(targets) + "\n", encoding="utf8")
+        env["PYTHONUTF8"] = "1"
+        targets = ["@" + str(arguments)]
     cmd = [*job["pytest_cmd"], "-q", "--tb=short", "--no-header",
            # --continue-on-collection-errors: a single file that fails to
            # import (e.g. an env-specific ModuleNotFoundError) must NOT abort
@@ -1471,7 +1491,7 @@ def _run_batch_job(job: dict) -> dict:
            # pre-register the ascend dir so the batch matches real CI.
            "--continue-on-collection-errors",
            "-p", "main2main_flow.scripts.utils.ut_namespace",
-           *job["targets"], "-k", job["exclude_expr"]]
+           *targets, "-k", job["exclude_expr"]]
     out = ""
     code = -1
     timed_out = False
@@ -1489,6 +1509,8 @@ def _run_batch_job(job: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 — one shard must not kill others
         out = f"harness error: {exc}"
     finally:
+        if arguments:
+            arguments.unlink(missing_ok=True)
         for path in (out_path, err_path):
             try:
                 path.unlink(missing_ok=True)
@@ -1509,6 +1531,13 @@ def _run_batch_job(job: dict) -> dict:
             encoding="utf-8")
     except OSError as exc:  # noqa: BLE001 — a log write must not gate UT
         ts_print(f"[pre_ci] ut: could not write {part}: {exc}")
+    if job.get("release_upgrade"):
+        try:
+            job["imports"] = json.loads(report.read_text("utf8"))
+        except (OSError, ValueError):
+            job["imports"] = {}
+        finally:
+            report.unlink(missing_ok=True)
     return {
         **job,
         "exit": code,
@@ -1518,13 +1547,50 @@ def _run_batch_job(job: dict) -> dict:
     }
 
 
+def _validate_lane(job: dict) -> dict:
+    """Do not infer a runtime version from the requested environment variable."""
+    expected = job["vllm_version"]
+    lane = dict(job.get("imports") or {}, lane="release" if expected else "main",
+                shard=job["shard"], exit=job["exit"], failures={})
+    actual = lane.get("version", "").split("+")[0].removeprefix("v")
+    if lane.get("import_error"):
+        lane["problem"] = "environment: " + lane["import_error"]
+    elif not actual or not lane.get("plugin_file") or not lane.get("vllm_file"):
+        lane["problem"] = "tool: missing runtime evidence"
+    elif (not Path(lane["vllm_file"]).is_relative_to(Path(job["vllm_tree"]).resolve() / "vllm")
+          or not Path(lane["plugin_file"]).is_relative_to(Path(job["repo"]).resolve() / "vllm_ascend")
+          or lane.get("override") != expected):
+        lane["problem"] = "version: wrong checkout or version override"
+    elif expected and actual != expected:
+        # Generated _version.py can be absent on a source checkout.
+        # The original fetch uses --no-tags. In that case the flow has already
+        # checked FETCH_HEAD against the peeled upstream tag during preparation.
+        commit = job.get("verified_commit")
+        if actual != "dev" or not (
+            run_git(job["vllm_tree"], "rev-parse", "HEAD").strip() == commit if commit else
+            "v" + expected in run_git(job["vllm_tree"], "tag", "--points-at", "HEAD").splitlines()
+        ):
+            lane["problem"] = f"version: expected {expected}, loaded {actual}"
+        else:
+            lane["source_tag"] = "v" + expected
+    if not lane.get("problem"):
+        if job["exit"] == 0 and (lane.get("failed") or lane.get("error")):
+            lane["problem"] = "tool: failure counts contradict successful exit"
+        elif job["timed_out"] or job["exit"] not in (0, 1) or lane.get("not_run"):
+            lane["problem"] = "tool: incomplete pytest batch"
+        elif not any(lane.get(k) for k in ("passed", "failed", "error")):
+            lane["problem"] = "not run: no executed tests"
+    return lane
+
+
 def check_ut(repo: Path, vllm_path: str | Path | None = None,
              vllm_release_path: str | Path | None = None,
              release_tag: str = "",
              known_failures: set[str] | None = None,
              node_ids: list[str] | None = None,
              log_path: Path | str | None = None,
-             lanes_parallel: bool | None = None) -> dict:
+             lanes_parallel: bool | None = None, release_upgrade: bool = False,
+             verified_commit: str = "") -> dict:
     """Run the CPU-UT batch, aligned with CI's single-process execution.
 
     Runs the same CPU-routed tests/ut/* files as CI's CPU runner
@@ -1693,7 +1759,10 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
 
     # Release-lane batches only: node IDs known to fail on the release
     # lane independent of the current adaptation (never block).
-    baseline = _load_release_baseline() if vllm_release_path else set()
+    lanes = []
+    if release_upgrade:
+        known_failures = set()
+    baseline = _load_release_baseline() if vllm_release_path and not release_upgrade else set()
     # Main lane: node IDs this run's pristine base tree already failed
     # (see _load_main_baseline).  known_failures=None → load the snapshot;
     # an explicit set() disables the exemption (snapshot mode).
@@ -1701,7 +1770,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                      else _load_main_baseline())
     # Cross-run environment-shaped failures (probe import / MagicMock dtype
     # shapes) that the per-run snapshot may have missed at kickoff.
-    env_baseline = _main_env_baseline_entries()
+    env_baseline = [] if release_upgrade else _main_env_baseline_entries()
     if env_baseline:
         ts_print(f"[pre_ci] ut: {len(env_baseline)} known environment-shaped "
                  f"failure(s) loaded from the cross-run baseline "
@@ -1787,6 +1856,8 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 "run_name": run_name,
                 "repo": repo,
                 "vllm_tree": batch_vllm,
+                "release_upgrade": release_upgrade,
+                "verified_commit": verified_commit,
                 "vllm_version": vllm_version,
                 "fake_bin_dir": fake_bin_dir,
                 "pytest_cmd": pytest_cmd,
@@ -1891,6 +1962,17 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             name = res["run_name"]
             vllm_version = res["vllm_version"]
             target_files = res["target_files"]
+            if release_upgrade:
+                lane = _validate_lane(res)
+                if not res.get("imports") and res["exit"]:
+                    missing = re.search(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)", clean)
+                    if missing:
+                        lane["problem"] = f"environment: missing dependency {missing[1]}"
+                    lane["not_run"] = res["targets"]
+                lanes.append(lane)
+                if lane.get("problem"):
+                    all_files_clean = False
+                    all_violations.append(f"[{label}] {lane['problem']}")
             if res["timed_out"]:
                 # A batch that never finished is not certified — silence was
                 # the old behaviour and it let a hung shard read as clean.
@@ -1920,6 +2002,12 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 if token in seen:
                     continue
                 seen.add(token)
+                if release_upgrade:
+                    message = lane["errors"].get(token) or line.strip()
+                    lane["failures"][token] = message
+                    missing = re.search(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)", message)
+                    if missing and missing[1].split(".")[0] not in {"vllm", "vllm_ascend"}:
+                        lane["problem"] = f"environment: missing dependency {missing[1]}"
                 v = f"[{label}] {line.strip()}"
                 ex = _failure_excerpt(clean, line.strip())
                 if ex:
@@ -1946,7 +2034,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                             f"{_failure_kind(line.strip())}) — exempt "
                             f"(MAIN2MAIN_UT_ENV_BASELINE=0 disables)")
                         continue
-                elif (_release_inherits_main_baseline()
+                elif (not release_upgrade and _release_inherits_main_baseline()
                         and _node_matches_baseline(token, main_baseline)):
                     # The base tree already fails this node on the main
                     # lane.  Same failure kind (or an unparseable one) →
@@ -1977,6 +2065,10 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 all_violations.append(v)
                 blocking_nodes.add(token)
                 run_blocking += 1
+            if release_upgrade and run_blocking:
+                all_files_clean = False
+                if not res["exit"]:
+                    lane["problem"] = "tool: failure log contradicts successful exit"
             if res["exit"] != 0 and not res["timed_out"]:
                 if not seen:
                     all_files_clean = False
@@ -2071,9 +2163,11 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             cleanup_note = (
                 f"; cleared {len(acted)} leftover proxy process(es) on "
                 f"port(s) {', '.join(map(str, ports))}")
+        evidence = {"lanes": lanes, "harness_error": bool(
+            blocking_unparsed or any(item.get("problem") for item in lanes))} if release_upgrade else {}
         if all_files_clean:
             ts_print(f"\n[pre_ci] ut: OK — {scope_note} clean")
-            return {"violations": [],
+            return {**evidence, "violations": [],
                     "detail": f"UT clean ({scope_note}, "
                               f"{batch_note})" + aggregate_note
                     + baseline_note + install_note + cleanup_note,
@@ -2086,14 +2180,15 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                     "release_install": release_install,
                     "port_cleanup": port_cleanup,
                     "reduced": reduced}
-        ts_print(f"\n[pre_ci] ut: {len(all_violations)} NEW failure(s) "
-                 f"(blocking):")
+        heading = ("Release validation blocked" if release_upgrade
+                   else f"{len(all_violations)} new UT failure(s)")
+        ts_print(f"\n[pre_ci] ut: {heading} (blocking):")
         for v in all_violations[:20]:
             ts_print(f"  {v}")
         if len(all_violations) > 20:
             ts_print(f"  ... and {len(all_violations) - 20} more")
-        return {"violations": all_violations,
-                "detail": f"{len(all_violations)} new UT failure(s): "
+        return {**evidence, "violations": all_violations,
+                "detail": f"{heading}: "
                           + "; ".join(details) + baseline_note + install_note
                           + cleanup_note,
                 "log_path": str(log_path),

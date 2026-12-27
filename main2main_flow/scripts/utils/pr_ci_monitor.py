@@ -475,7 +475,7 @@ def _release_tag(ascend_path: Path) -> str:
 
 def _await_terminal(repo: str, head: str, *, deadline: float,
                     round_deadline: float, poll_sec: int,
-                    pr_closed: Callable[[], bool]) -> tuple[str, list[dict]]:
+                    pr_closed: Callable[[], bool], require_success: bool = False) -> tuple[str, list[dict]]:
     """Poll check-runs on one head sha until terminal.
 
     Returns (outcome, failing_checks); outcome is one of
@@ -494,6 +494,8 @@ def _await_terminal(repo: str, head: str, *, deadline: float,
                     ts_print(f"[pr-ci-watch] {len(superseded)} superseded "
                              "check-run(s) ignored (older attempt of the "
                              "same check)")
+                if require_success:
+                    return "terminal", [c for c in current if c.get("conclusion") != "success"]
                 failing = [c for c in current
                            if c.get("status") == "completed"
                            and c.get("conclusion") not in _IGNORED_CONCLUSIONS
@@ -540,7 +542,7 @@ def watch_and_fix(pr_url: str, ascend_path: str | Path,
                   overall_timeout_min: int = 0, fix_rounds: int = -1,
                   reruns: int = -1, with_baseline: bool | None = None,
                   with_comment: bool | None = None,
-                  session_id: str = "") -> dict:
+                  session_id: str = "", observe_only: bool = False) -> dict:
     """Watch one PR's CI to a terminal verdict, repairing along the way.
 
     Budgets default from MAIN2MAIN_PR_WATCH_* env (see AGENTS.md).  Never
@@ -588,6 +590,7 @@ def watch_and_fix(pr_url: str, ascend_path: str | Path,
             outcome, failing = _await_terminal(
                 repo, head, deadline=deadline, round_deadline=round_deadline,
                 poll_sec=poll_sec,
+                **({"require_success": True} if observe_only else {}),
                 pr_closed=lambda: _pr_closed(_pr_view(repo, num)))
             if outcome != "terminal":
                 status = outcome
@@ -601,6 +604,10 @@ def watch_and_fix(pr_url: str, ascend_path: str | Path,
             round_dir.mkdir(parents=True, exist_ok=True)
             (round_dir / "checks.json").write_text(
                 json.dumps(failing, indent=2), encoding="utf-8")
+            if observe_only:
+                # The normal CI repair/rebase path does not enforce release edit permissions.
+                status = "needs-review"
+                break
 
             # ci-gate fails whenever any upstream job fails — the real
             # signal lives in the non-aggregator checks.
@@ -802,7 +809,7 @@ def watch_and_fix(pr_url: str, ascend_path: str | Path,
                 encoding="utf-8")
         except OSError:
             pass
-        if (with_comment and status in ("exhausted", "timeout", "inherited")
+        if (not observe_only and with_comment and status in ("exhausted", "timeout", "inherited")
                 and last_failing):
             try:
                 _post_comment(repo, num, watch_dir, status, last_failing,

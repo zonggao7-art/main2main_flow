@@ -74,6 +74,8 @@ def is_auto_pr(pull: dict) -> tuple[bool, str]:
     """Return whether *pull* is the submitter-dev auto PR this tool may touch."""
     if pull.get("state") != "open":
         return False, f"PR is {pull.get('state')!r}, not open"
+    if ((pull.get("head") or {}).get("ref") or "").startswith("update/main2main-release-"):
+        return False, "release PR excluded from daily maintenance"
     labels = {label["name"] for label in pull.get("labels", [])}
     if MAIN2MAIN_LABEL not in labels:
         return False, f"PR is not labeled {MAIN2MAIN_LABEL!r}"

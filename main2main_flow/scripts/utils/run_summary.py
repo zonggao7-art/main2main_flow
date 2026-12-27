@@ -26,7 +26,7 @@ from typing import Any
 from main2main_flow.scripts.utils.run_tests import PASS_RESULTS
 from main2main_flow.scripts.utils.utils import (
     EACH_STEP_SUMMARY_FILE, FINAL_STATUS_FILE, PRE_CI_ROUND_FILE_FMT,
-    RUN_RESULT_FILE, STEPS_DIR, STEPS_FILE, WORKSPACE_DIR, ts_print,
+    RELEASE_VALIDATION_FILE, RUN_RESULT_FILE, STEPS_DIR, STEPS_FILE, WORKSPACE_DIR, ts_print,
 )
 
 # Adapter-authored per-step verdict (agents/adapter/SKILL.md).
@@ -161,6 +161,7 @@ def _step_view(step: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "id": step["id"],
+        "release": bool(step.get("release")),
         "start": step.get("start_commit", ""),
         "end": step.get("end_commit", ""),
         "commits": int(step.get("commit_count") or 0),
@@ -321,7 +322,7 @@ def _files_cell(view: dict[str, Any]) -> str:
         return "—"
     parts = []
     for path in view["files"]:
-        mark = "" if path.startswith(IN_SCOPE_PREFIXES) else "⚠ "
+        mark = "" if view.get("release") or path.startswith(IN_SCOPE_PREFIXES) else "⚠ "
         parts.append(f"{mark}`{path}`")
     return ", ".join(parts)
 
@@ -380,9 +381,16 @@ def _render_step_details(view: dict[str, Any]) -> list[str]:
                 # zero-progress guard re-analyzing without burning a round.
                 why = ("skipped (no-op — the final gate covers this run)"
                        if view["status"] == "noop"
-                       else "no e2e: fix changed nothing")
+                       else "see release validation below" if view.get("release") else "no e2e: fix changed nothing")
+                attempts = view["pre_ci"].get(round_no, [])
+                if view.get("release") and attempts:
+                    skipped = [c["name"] for c in attempts[-1].get("checks", []) if c.get("skipped")]
+                    if os.getenv("MAIN2MAIN_SKIP_IMPORT_PROBE") == "1":
+                        skipped.append("import probe")
+                    if skipped:
+                        why += "; skipped checks: " + ", ".join(skipped)
                 lines.append(
-                    f"| R{round_no} | {_pre_ci_cell(view['pre_ci'].get(round_no, []))} "
+                    f"| R{round_no} | {_pre_ci_cell(attempts)} "
                     f"| — ({why}) | — | — |")
                 continue
             passed, soft, failed = _suite_counts(round_data)
@@ -414,6 +422,8 @@ def _render_step_details(view: dict[str, Any]) -> list[str]:
     bullets = _summary_bullets(view["summary"])
     if bullets:
         lines += bullets
+    elif view.get("release") and view["summary"]:
+        lines.append(f"- Adapter summary: {STEPS_DIR}/{view['id']}/{EACH_STEP_SUMMARY_FILE}")
     elif view["status"] != "noop":
         lines.append("- (no adapter summary recorded)")
     lines += ["", "</details>", ""]
@@ -476,8 +486,17 @@ def render_run_summary(state: Any, pr_url: str = "",
                 e2e_cell = "".join(_round_glyph(view["rounds"][r])
                                    for r in sorted(view["rounds"])) or "—"
         outcome = _outcome(view, index, done)
-        if steps[index].get("release") and status.get("error") and not view["attempted"]:
+        validation = getattr(state, "release_validation", {})
+        if view["release"] and validation and validation.get("rounds"):
+            view["files"] = getattr(state, "changed_files", [])
+            outcome = "validation " + validation["status"] + (", submitted" if pr_url and pr_url != "SKIP_PUSH"
+                                                              else ", not submitted")
+            e2e_cell = validation["e2e"]
+        elif view["release"] and status.get("error") and not view["rounds"] and index >= done:
             outcome = "stopped before validation"
+            if getattr(state, "cur_patch_path", ""):
+                view["files"] = getattr(state, "changed_files", [])
+                outcome = "review passed, release tests pending"
         lines.append(
             f"| {index + 1} | `{view['start'][:8]}..{view['end'][:8]}` "
             f"| {view['commits']} | {pre_cell} | {e2e_cell} "
@@ -491,6 +510,65 @@ def render_run_summary(state: Any, pr_url: str = "",
 
 
 # ── entry point ───────────────────────────────────────────────────────────────
+
+def render_release_preview(review, validation, error):
+    """Use the checked inventory and review snapshot, never a previous run's decisions."""
+    record = review.record
+    plan = record["plan"]
+    snapshot = getattr(review, "snapshot", None)
+    after = json.loads(snapshot[2]) if snapshot else {}
+    if error and not snapshot:
+        # A partial tree can be counted but must never supply approved decisions.
+        try:
+            review.check_scope()
+            after = review.scan_remaining()
+        except (OSError, ValueError, RuntimeError):
+            pass
+    decisions = {row["id"]: row for row in json.loads(snapshot[1])} if snapshot else {}
+    lines = [
+        f"# vLLM {plan['old_tag']} → {plan['target_tag']}",
+        "BLOCKED — incomplete or failed run" if error else "Local validation passed. Remote checks separate.",
+        f"Fixed development commit: {plan['base_commit']} (baseline rebase skipped)",
+        f"Old: {plan['old_commit']} · Target: {plan['release_commit']} · Plugin: {record['plugin_commit']}",
+        f"Search: {record['search']} · literal {plan['old_tag'][1:]}",
+        f"Before: {record['occurrences']} hits in {record['files']} files. "
+        f"After: {after.get('occurrences', 'unverified')} hits in {after.get('files', 'unverified')} files.",
+        "Manual approval: " + (str(after["needs_approval"]) if snapshot else "review incomplete, counts provisional"),
+        "Allowed marker files: " + ", ".join(review.markers),
+        "Tests: " + (_release_validation_text(validation, paths=False) if validation else "neither version validated"),
+        "## Decisions by original hit (file, line, byte column)",
+    ]
+    for key, hit in enumerate(record["hits"], 1):
+        row = decisions.get(key, {})
+        marker = hit["decision"].startswith("update_")
+        action = row.get("action", hit["decision"] if marker else "unverified")
+        reason = row.get("evidence", "approved release marker policy" if marker else "")
+        lines.append(f"- {key} {hit['path']}:{hit['line']}:{hit['byte_column']} "
+                     f"{action} {reason} {row.get('plan', '')}".rstrip())
+    return "\n".join(lines) + "\n"
+
+
+def _release_validation_text(validation, paths=True):
+    text = (f"\nRelease validation: {validation['status']} · {RELEASE_VALIDATION_FILE}\n"
+             f"Hardware: {validation['hardware']} · development E2E: {validation['e2e']} · "
+             f"release smoke: {validation['smoke']}\n")
+    for i, report in enumerate(validation["rounds"], 1):
+        mode = "reduced" if report["reduced"] else "full"
+        result = "passed" if report["all_passed"] else report.get("classification", "failed")
+        text += f"\nRound {i} ({mode}): {result}\n"
+        for check in report["checks"]:
+            if check.get("skipped"):
+                text += f"- {check['name']}: not run in this round\n"
+            for lane in check.get("lanes", []):
+                counts = ", ".join(f"{key}={lane.get(key, 0)}" for key in
+                                   ("passed", "failed", "skipped", "error", "deselected", "xfailed", "xpassed"))
+                text += (f"- {lane['lane']} {lane.get('version', 'unknown')}: {counts}, "
+                         f"not run={len(lane.get('not_run', []))} {lane.get('problem', '')}\n")
+                if paths:
+                    text += (f"  vllm: {lane.get('vllm_file', 'not loaded')} · "
+                             f"plugin: {lane.get('plugin_file', 'not loaded')}\n")
+    return text
+
 
 def emit_run_summary(state: Any, pr_url: str = "", pr_note: str = "") -> None:
     """Write the run summary to the workspace and the Actions job page.
@@ -506,9 +584,13 @@ def emit_run_summary(state: Any, pr_url: str = "", pr_note: str = "") -> None:
                      f"fixed development commit: {state.base_commit} · baseline rebase skipped to preserve the development pin.\n")
             for step in getattr(state, "steps", []):
                 if step.get("release_files"):
-                    text += "\nRelease marker preview (temporary checkout):\n"
+                    text += "\nRelease markers (temporary checkout):\n"
                     for name in step["release_files"]:
                         text += f"- {json.dumps(name, ensure_ascii=False)}\n"
+            validation = getattr(state, "release_validation", {})
+            if validation:
+                text += _release_validation_text(validation)
+                text += f"\nRemote CI: {validation.get('remote_ci', 'not verified')}\n"
             status = _read_json(WORKSPACE_DIR / FINAL_STATUS_FILE) or {}
             if status.get("error"):
                 text += f"\n{status['error']}\n"

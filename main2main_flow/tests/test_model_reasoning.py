@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the actual OpenCode arguments without invoking a model."""
 
+import io
 import json
 import subprocess
 from types import SimpleNamespace
@@ -70,6 +71,29 @@ def test_startup_and_launch_use_the_same_project_catalog(monkeypatch, capsys):
     assert reasoning.model_args("gateway/acme/chat", HELP) == ["--model", "gateway/acme/chat#xhigh"]
     assert sum(cmd[1] == "api" for cmd in calls) == 1
     assert sum(cmd[1] == "models" for cmd in calls) == 1
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_tag_launch_preserves_reasoning_and_isolation(monkeypatch, tmp_path, standalone):
+    _mock_cli(monkeypatch, [{"providerID": "deepseek", "id": MODEL.split("/")[1],
+                             "variants": [{"id": "high"}]}])
+    monkeypatch.setattr(adapter, "_run_help", lambda: HELP + (" --standalone" if standalone else ""))
+    monkeypatch.setattr(adapter, "guard_env", lambda: {})
+    started = []
+
+    def popen(cmd, **kwargs):
+        started.append((cmd, kwargs))
+        return SimpleNamespace(stdin=io.StringIO(), stdout=iter(()), returncode=0, wait=lambda **kw: 0)
+
+    monkeypatch.setattr(adapter.subprocess, "Popen", popen)
+    adapter._run_once("tag prompt", None, None, None, model=MODEL, release_dir=str(tmp_path),
+                      model_config={"provider": {"deepseek": {}}})
+    cmd, options = started[0]
+    assert MODEL + "#high" in cmd and ("--standalone" in cmd) == standalone
+    assert "tag prompt" not in cmd and options["stdin"] == subprocess.PIPE
+    assert options["cwd"] == str(tmp_path)
+    config = json.loads(options["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["permission"]["external_directory"] == "deny"
 
 
 def test_v1_uses_variant_flag(monkeypatch):

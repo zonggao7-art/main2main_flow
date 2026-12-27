@@ -158,11 +158,14 @@ def _build_prompt(inputs: dict[str, Any]) -> tuple[str, list[str]]:
         agent_dir = "rebase"
     else:
         agent_dir = "adapter"
-    template = (_AGENT_DIR / agent_dir / "SKILL.md").read_text(encoding="utf-8")
+    template_name = "release.md" if inputs.get("release_inventory") else "SKILL.md"
+    template = (_AGENT_DIR / agent_dir / template_name).read_text(encoding="utf-8")
     ctx = {k: str(v) for k, v in inputs.items()}
 
     refs_loaded: list[str] = []
-    if role == "adapter-fix":
+    if inputs.get("release_inventory"):
+        ref_content = ""
+    elif role == "adapter-fix":
         ref_content = "(reference docs already in session context — see previous messages)"
         # vllm-report context is per-step; in fix mode (same step, retry) it is
         # already in session - do not re-send.  BUT keep the MCP dynamic-mode
@@ -284,6 +287,8 @@ def _build_prompt(inputs: dict[str, Any]) -> tuple[str, list[str]]:
 
 def _build_continue_prompt(inputs: dict[str, Any], retry: int) -> str:
     step_dir = inputs.get("step_dir", "")
+    if inputs.get("release_inventory"):
+        return _build_prompt(inputs)[0]
     return f"""Continue the adaptation task for step {inputs.get('step_id', '')}.
 
 The previous opencode run was terminated for lack of progress
@@ -352,7 +357,7 @@ def run_opencode_adapter(inputs: dict[str, Any],
                 _log_prompt(prompt, attempt, log_path)
 
             res = _run_once(prompt, log_path, raw_path, stderr_path,
-                            session_id, model=role_model)
+                            session_id, model=role_model, **inputs.get("release_options", {}))
             # Tolerate test doubles / older callers returning the 4-tuple.
             lines, reason, sid, rc = res[:4]
             api_err = res[4] if len(res) > 4 else None
@@ -458,8 +463,11 @@ def run_opencode_adapter(inputs: dict[str, Any],
 
     finally:
         if ascend_path:
-            ci_guard.restore(ascend_path, ci_snap,
-                             f"adapter session ({inputs.get('role', 'adapter')})")
+            touched = ci_guard.restore(ascend_path, ci_snap, f"adapter session ({inputs.get('role', 'adapter')})")
+            if touched and inputs.get("release_inventory"):
+                raise RuntimeError(f"Manual approval required for protected files: {touched}")
+    if inputs.get("release_inventory") and (last_reason or rc or api_err):
+        fatal_reason = fatal_reason or f"release adapter stopped ({last_reason}, exit={rc})"
     result = _build_result(step_path, inputs.get("ascend_path", ""), "".join(all_lines))
     result.session_id = new_session_id
     result.fatal_reason = fatal_reason
@@ -477,6 +485,7 @@ def run_opencode_review(
     stderr_path: Path | None = None,
     session_id: str = "",
     model: str | None = None,
+    release_dir: str = "", model_config: dict | None = None,
 ) -> tuple[str, str]:
     """Run opencode as an independent reviewer.
 
@@ -486,8 +495,10 @@ def run_opencode_review(
     """
     lines, _reason, sid, _rc, _api = _run_once(
         prompt, log_path, raw_path, stderr_path, session_id or None,
-        model=model,
+        model=model, **({"release_dir": release_dir, "model_config": model_config} if release_dir else {}),
     )
+    if release_dir and (_reason or _rc or _api):
+        return "", sid or ""
     return "".join(lines), sid or ""
 
 
@@ -549,6 +560,7 @@ def _run_once(
     stderr_path: Path | None,
     session_id: str | None = None,
     model: str | None = None,
+    release_dir: str = "", model_config: dict | None = None,
 ) -> tuple[list[str], _StopReason | None, str, int, dict | None]:
     stderr_fh = stderr_path.open("a", encoding="utf-8") if stderr_path else None
     # opencode >=2.x uses --auto, older versions use --dangerously-skip-permissions
@@ -577,9 +589,20 @@ def _run_once(
     # OSError [Errno 7] Argument list too long, killing the fix loop).
     # opencode also accepts the message via piped stdin (EOF terminates
     # it), so route oversized prompts there instead of argv.
-    stdin_prompt = len(prompt) > _MAX_ARGV_PROMPT_CHARS
+    if release_dir and "--standalone" in help_text:
+        cmd.append("--standalone")
+    stdin_prompt = bool(release_dir) or len(prompt) > _MAX_ARGV_PROMPT_CHARS
     if not stdin_prompt:
         cmd += ["--", prompt]
+    env = guard_env()
+    if release_dir:
+        config = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
+        config.setdefault("provider", {}).setdefault("deepseek", model_config["provider"]["deepseek"])
+        env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+        env["OPENCODE_DISABLE_EXTERNAL_INSTRUCTIONS"] = "1"
+        config["permission"] = {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow",
+                                "edit": "allow", "write": "allow", "external_directory": "deny"}
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if stdin_prompt else subprocess.DEVNULL,
@@ -587,15 +610,15 @@ def _run_once(
         stderr=stderr_fh or subprocess.DEVNULL,
         text=True,
         bufsize=1,
-        env=guard_env(),
+        env=env,
+        **({"cwd": release_dir, "encoding": "utf-8"} if release_dir else {}),
     )
     if stdin_prompt:
         # opencode blocks until stdin reaches EOF — write and close now.
         assert proc.stdin is not None
         proc.stdin.write(prompt)
         proc.stdin.close()
-        ts_print(f"[opencode] prompt {len(prompt)} chars routed via stdin "
-                 f"(argv would exceed the 128 KiB per-arg limit)")
+        ts_print(f"[opencode] prompt {len(prompt)} chars routed via stdin")
 
     lines_queue: queue.Queue[str | None] = queue.Queue()
 

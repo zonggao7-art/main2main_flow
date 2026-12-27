@@ -186,6 +186,8 @@ def run_final_quality_gate(
     release_tag: str = "",
     vllm_release_path: str | Path | None = None,
     scope: dict | None = None,
+    release_upgrade: bool = False,
+    verified_commit: str = "",
 ) -> tuple[bool, list[str]]:
     """Run format + mypy + UT on the final cumulative diff, before push.
 
@@ -373,6 +375,9 @@ def run_final_quality_gate(
             pre_cleanup = _free_fixed_ut_ports(
                 repo=repo, extra_ports=prior_ports, phase="gate-pre-ut")
         initial_kw: dict = {}
+        if release_upgrade:
+            # Never clear a release failure via a different, partial batch.
+            initial_kw.update(release_upgrade=True, lanes_parallel=False, verified_commit=verified_commit)
         if confirm_on and ut_nodes:
             initial_kw["lanes_parallel"] = False
         initial = _check_ut(
@@ -544,6 +549,8 @@ def run_final_quality_gate(
             entry["scope_skipped"] = True
         if extra:
             entry.update(extra)
+        if release_upgrade and entry["skipped"] and not entry.get("scope_skipped"):
+            entry.update(passed=False, harness_error=True)
         checks.append(entry)
 
     _add("format", fmt_ok, fmt, {"autofix": fmt.get("autofix")})
@@ -551,7 +558,15 @@ def run_final_quality_gate(
     _add("mypy-tests-imports", imports_ok, test_imports)
     _add("vllm-imports", scan_ok, imports_scan)
     _add("security-shapes", shapes_ok, shapes)
+    if release_upgrade and run_ut:
+        required = {"main", "release"} if ut_release else {"main"}
+        lanes = ut.get("lanes", [])
+        if ({lane["lane"] for lane in lanes} != required or ut.get("harness_error")
+                or any(lane.get("problem") for lane in lanes)):
+            ut_ok = False
+            ut["harness_error"] = True
     _add("ut", ut_ok, ut, {
+        **({"lanes": ut.get("lanes", [])} if release_upgrade else {}),
         # UT now only runs here, so the fix adapter MUST get the transcript
         # and the exact node IDs to narrow the next round with.
         "log_path": ut.get("log_path", ""),
@@ -577,6 +592,7 @@ def run_final_quality_gate(
     harness_only = bool(failed) and all(c.get("harness_error") for c in failed)
 
     result = {
+        **({"release_upgrade": True} if release_upgrade else {}),
         "all_passed": all_passed,
         "reduced": reduced,
         "scope": {
@@ -644,6 +660,8 @@ def failed_scope_from(gate_path: str | Path) -> dict:
     except (OSError, json.JSONDecodeError):
         return {}
     failed = [c for c in data.get("checks", []) if not c.get("passed")]
+    if data.get("release_upgrade") and any(c.get("harness_error") for c in failed):
+        return {}
     if not failed or data.get("harness_only"):
         return {}
 
@@ -665,7 +683,7 @@ def failed_scope_from(gate_path: str | Path) -> dict:
         scope["mypy_release"] = "release(" in mypy_detail
 
     if "ut" in names:
-        nodes = [n for n in (data.get("failed_ut_nodes") or []) if n]
+        nodes = [n for n in (data.get("repair_nodes") or data.get("failed_ut_nodes") or []) if n]
         scope["ut_nodes"] = nodes
         violations = [v for c in failed if c["name"] == "ut"
                       for v in c.get("violations", [])]

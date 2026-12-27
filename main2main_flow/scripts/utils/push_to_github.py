@@ -40,7 +40,7 @@ from datetime import datetime
 from pathlib import Path
 
 from main2main_flow.scripts.utils import ci_config_guard
-from main2main_flow.scripts.utils.utils import run_git, ts_print
+from main2main_flow.scripts.utils.utils import RELEASE_PR_BODY_FILE, run_git, run_git_bytes, ts_print
 
 DEFAULT_WORKSPACE_DIR = Path(__file__).parent.parent.parent / "workspace"
 
@@ -462,13 +462,15 @@ def _push_with_lease(ascend_path: Path, branch: str) -> None:
 
 
 def _push_branch_to_fork(ascend_path: Path, branch: str, head_fork: str,
-                         base_ref: str = "") -> str:
+                         base_ref: str = "", *, create_only: bool = False) -> str:
     """Push *branch* to the fork (or origin in local mode).
 
     Returns the PR head ref (``owner:branch`` for a fork push, plain branch
     for local).  Shared by the normal PR path and the gate-failure backup
     path so both use the same push hardening and origin restoration.
     """
+    if create_only and not head_fork:
+        raise ValueError("Release publishing requires HEAD_FORK")
     if not head_fork:
         _force_squash(ascend_path, base_ref, branch)
         run_git(ascend_path, "push", "origin", branch)
@@ -479,7 +481,15 @@ def _push_branch_to_fork(ascend_path: Path, branch: str, head_fork: str,
     try:
         run_git(ascend_path, "remote", "set-url", "origin", fork_url)
         ts_print(f"[push] Set origin to {fork_url}")
-        _git_push(ascend_path, branch, base_ref=base_ref)
+        if create_only:
+            # The reviewed single commit must never be squashed or replace an existing ref.
+            if not base_ref or ci_config_guard.committed_violations(ascend_path, base_ref):
+                raise RuntimeError("Missing release base or forbidden .github changes")
+            ref = f"refs/heads/{branch}"
+            # Empty expected value requires an absent branch, including on retries.
+            _push_via_proxy(ascend_path, head_fork, f"HEAD:{ref}", f"--force-with-lease={ref}:")
+        else:
+            _git_push(ascend_path, branch, base_ref=base_ref)
         ts_print(f"[push] Pushed to {fork_url}")
     finally:
         run_git(ascend_path, "remote", "set-url", "origin", saved_origin)
@@ -800,6 +810,7 @@ def push_and_create_pr(
     branch_name: str = "",
     base_ref: str = "",
     update_baseline: bool = True,
+    reviewed_patch: bytes | None = None,
 ) -> str:
     """Create a branch (or reuse current), push to fork, and open a GitHub PR.
 
@@ -811,6 +822,15 @@ def push_and_create_pr(
     of shipping a silently unreviewed PR (raised only after the baseline
     write-back, which must not be lost to a label/comment problem).
     """
+    if reviewed_patch is not None:
+        if branch_name:
+            raise ValueError("Release publishing generates its own branch, unset PR_BRANCH_NAME")
+        if not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[\w.-]+", repo, re.ASCII)
+                   and repo.split("/")[1] not in (".", "..") for repo in (github_repo, head_fork)):
+            raise ValueError("Release publishing requires PR_REPO and HEAD_FORK in owner/repository form")
+        if github_repo.casefold() == head_fork.casefold():
+            raise ValueError("Release HEAD_FORK must differ from PR_REPO")
+        labels = [label for label in labels or [] if label.strip().casefold() != "main2main"]
     if not github_repo:
         ts_print("[push] GITHUB_REPO is empty, cannot create PR.", file=sys.stderr)
         return ""
@@ -821,6 +841,23 @@ def push_and_create_pr(
         pr_description = ""
     else:
         pr_description = summary_file.read_text(encoding="utf-8")
+    body_args = ["--body", pr_description]
+    if reviewed_patch is not None:
+        if not pr_description.strip() or not patch_path or patch_path.read_bytes() != reviewed_patch:
+            raise RuntimeError("Missing release preview or modified patch")
+        # Keep the full per-hit ledger in the existing workflow artifacts.
+        # Avoid passing the inventory through platform command-line limits.
+        body_file = summary_file
+        if len(pr_description.encode("utf8")) > 60000:
+            header = pr_description.partition("\n## Decisions by original hit")[0]
+            notice = "\n\nFull per-hit evidence is in the run workspace (final_summary.md)."
+            if os.getenv("GITHUB_RUN_ID") and os.getenv("GITHUB_REPOSITORY"):
+                notice += f" https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+            if len((header + notice).encode("utf8")) > 60000:
+                raise RuntimeError("Release summary too long for PR. Full preview retained locally.")
+            body_file = summary_file.with_name(RELEASE_PR_BODY_FILE)
+            body_file.write_text(header + notice, encoding="utf8")
+        body_args = ["--body-file", str(body_file.resolve())]
 
     # ---- branch ----
     current_branch = run_git(ascend_path, "branch", "--show-current").strip()
@@ -847,7 +884,24 @@ def push_and_create_pr(
 
         # Decide branch and apply patch
         keep_branch = os.getenv("MAIN2MAIN_KEEP_BRANCH", "false").lower() == "true"
-        if has_patch:
+        if reviewed_patch is not None:
+            # Release adaptations already exist in the detached checkout. Never
+            # apply them twice or include new files created by test tooling.
+            if not is_detached or not base_ref or not reviewed_patch or not has_patch:
+                raise RuntimeError("Expected a reviewed release worktree and patch")
+            if run_git(ascend_path, "rev-parse", "HEAD").strip() != base_ref:
+                raise RuntimeError("Release base moved")
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            branch = f"update/main2main-release-{ts}"
+            if branch == os.getenv("MAIN2MAIN_BASELINE_REF"):
+                raise ValueError("Release branch conflicts with the configured baseline")
+            run_git(ascend_path, "checkout", "-b", branch)
+            run_git(ascend_path, "add", "-u")
+            run_git(ascend_path, "commit", "-s", "-m", f"main2main: upgrade vLLM {old_commit} to {new_commit}")
+            if (run_git(ascend_path, "rev-parse", "HEAD^").strip() != base_ref
+                    or run_git_bytes(ascend_path, "diff", base_ref, "HEAD") != reviewed_patch):
+                raise RuntimeError("Release commit differs from reviewed patch")
+        elif has_patch:
             if keep_branch and not is_detached:
                 # Reuse existing branch.  generate_final_post already squashed
                 # and committed — just push.  Only add a new commit if there are
@@ -896,7 +950,7 @@ def push_and_create_pr(
 
         # ---- push ----
         head_ref = _push_branch_to_fork(
-            ascend_path, branch, head_fork, base_ref=base_ref)
+            ascend_path, branch, head_fork, base_ref=base_ref, create_only=reviewed_patch is not None)
 
         # ---- PR ----
         base_branch = _detect_default_branch(ascend_path, remote="origin")
@@ -913,11 +967,12 @@ def push_and_create_pr(
         if head_fork:
             _wait_for_fork_ref(head_fork, branch, local_head)
 
-        pr_title = _build_pr_title(old_commit, new_commit)
+        pr_title = (f"[Misc]feat: adapt to vLLM release {new_commit}" if reviewed_patch is not None
+                    else _build_pr_title(old_commit, new_commit))
         gh_cmd = [
             "gh", "pr", "create",
             "--title", pr_title,
-            "--body", pr_description,
+            *body_args,
             "--head", head_ref,
             "--base", base_branch,
             "--repo", github_repo,
@@ -985,22 +1040,16 @@ def push_and_create_pr(
         Path(pr_url_file).write_text(pr_url + "\n")
         ts_print(f"[push] PR URL written to {pr_url_file}")
 
-        # ---- close old main2main PRs ----
-        _close_old_main2main_prs(github_repo, pr_number)
-
-        # ---- update baseline ref for next day's incremental run ----
-        # The branch we just pushed contains the accumulated adaptation
-        # state; mark it as the baseline so tomorrow's run can rebase on
-        # top instead of starting from upstream/main.  Must not be lost to
-        # a transient failure silently: without it the next run falls back
-        # to fresh mode and the incremental adaptation state is gone.
-        _update_baseline_after_push(
-            ascend_path, head_fork, branch, update_baseline=update_baseline)
-
-        # ---- delete old main2main_auto_* timestamped branches ----
-        keep_n = int(os.getenv("MAIN2MAIN_KEEP_BRANCHES", "3"))
-        _delete_old_main2main_branches(ascend_path, head_fork,
-                                        github_repo=github_repo, keep_n=keep_n)
+        # Release PRs never participate in daily PR cleanup or baseline write-back.
+        if reviewed_patch is None:
+            _close_old_main2main_prs(github_repo, pr_number)
+            _update_baseline_after_push(
+                ascend_path, head_fork, branch, update_baseline=update_baseline)
+            keep_n = int(os.getenv("MAIN2MAIN_KEEP_BRANCHES", "3"))
+            _delete_old_main2main_branches(ascend_path, head_fork,
+                                            github_repo=github_repo, keep_n=keep_n)
+        else:
+            ts_print("[push] Release PR: daily baseline and older PRs untouched.")
 
         # ---- label / review-comment verdict ----
         # Deliberately the LAST step: the PR is already up and the baseline

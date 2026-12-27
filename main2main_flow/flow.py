@@ -39,14 +39,14 @@ from main2main_flow.scripts.utils.lessons import (
 from main2main_flow.scripts.utils.push_to_github import (push_and_create_pr, push_backup_branch, resolve_squash_baseline)
 from main2main_flow.scripts.utils.pr_ci_monitor import watch_and_fix
 from main2main_flow.scripts.utils.run_summary import (
-    emit_run_summary, record_pre_ci_attempt)
+    emit_run_summary, record_pre_ci_attempt, render_release_preview)
 from main2main_flow.scripts.utils.run_tests import (
     PASS_RESULTS,
     RunTestsError,
     _DEFAULT_ESTIMATED_SECONDS,
     _load_estimated_times,
     build_test_errors_detail,
-    pin_free_npu_chips,
+    NpuProbeUnavailable, detect_free_npu_chips, pin_free_npu_chips,
     run_tests,
 )
 from main2main_flow.scripts.utils.extended_e2e import (
@@ -57,13 +57,15 @@ from main2main_flow.scripts.utils.extended_e2e import (
     prune_fixed_set,
     resolve_extended_cases,
 )
+from main2main_flow.scripts.utils.release_review import ReleaseReview
 from main2main_flow.scripts.utils.commit_ref import RELEASE_MARKER, run_update
 from main2main_flow.scripts.utils.final_quality_gate import (
     failed_scope_from, run_final_quality_gate)
-from main2main_flow.scripts.utils.ut_check import compute_base_ut_baseline
+from main2main_flow.scripts.utils.ut_check import check_ut, compute_base_ut_baseline
 from main2main_flow.scripts.utils.utils import (
     UpgradeCompleted, UpgradeFailed, UpgradePartial,
-    HasCommit, HasNoCommit, resolve_path, WORKSPACE_DIR, DETECT_FILE, RELEASE_INVENTORY_FILE, STEPS_FILE, FINAL_SUMMARY_FILE, FINAL_TARGET_PATCH_FILE,
+    HasCommit, HasNoCommit, resolve_path, WORKSPACE_DIR, DETECT_FILE, RELEASE_INVENTORY_FILE,
+    RELEASE_BASELINE_LOG, RELEASE_VALIDATION_FILE, STEPS_FILE, FINAL_SUMMARY_FILE, FINAL_TARGET_PATCH_FILE,
     STEPS_DIR, VLLM_GIT_PATCH_FILE, VLLM_GIT_CHANGED_FILES, PRE_CI_CHECK_FILE,
     PRE_CI_TREE_EVENTS_FILE,
     EACH_STEP_SUMMARY_FILE, EACH_STEP_TARGET_PATCH_FILE, EACH_STEP_CODE_STRUCTURE_GUIDE_FILE, ADAPTER_QA_FILE,
@@ -802,6 +804,7 @@ class Main2MainState(BaseModel):
     target_release: str = ""
     include_rc: bool = False
     release_plan: dict = {}
+    release_validation: dict = {}
 
     # Git worktree of the pinned release tag (from vllm-ascend's
     # .github/vllm-release-tag.commit), created in initialize.  Enables the
@@ -896,6 +899,8 @@ class Main2MainFlow:
 
     def _load_interface_report(self):
         """Disable unusable evidence instead of interrupting the existing flow."""
+        if self.state.release_plan:
+            return None
         path = "" if self.state.interface_scan_failed else (
             self.state.interface_report or os.environ.get("MAIN2MAIN_INTERFACE_REPORT", ""))
         try:
@@ -1040,18 +1045,25 @@ class Main2MainFlow:
         report, assessment = self._interface_assessment(
             step_id, step_dir, read_only=read_only_interface_review, warnings=handoff_warnings,
         )
+        release = self.state.release_plan
+        if release and not diff:
+            raise RuntimeError("Missing release diff")
         if not diff and not (report and report.roots):
             return [], [], qa_session_id
 
         lessons_path = Path(__file__).parent / "agents" / "adapter-qa" / "reference" / "review-lessons.md"
-        if not lessons_path.exists():
+        if not release and not lessons_path.exists():
             return [], [], qa_session_id
         qa_template_path = Path(__file__).parent / "agents" / "adapter-qa" / "SKILL.md"
+        if release:
+            qa_template_path = qa_template_path.with_name("release.md")
+            if not qa_template_path.is_file() or not qa_template_path.stat().st_size:
+                raise RuntimeError("Missing release QA template")
         qa_template = ""
         if qa_template_path.exists():
             qa_template = qa_template_path.read_text(encoding="utf-8")
 
-        lessons = lessons_path.read_text(encoding="utf-8")
+        lessons = "" if release else lessons_path.read_text(encoding="utf-8")
         # Inject only the checklist skeleton (section/subsection headings) —
         # the full review-lessons.md (with the classic examples) stays at
         # {lessons_path} for on-demand reading.  Inlining all of it (~6KB)
@@ -1073,6 +1085,8 @@ class Main2MainFlow:
         try:
             diff_full_path.write_text(diff + "\n", encoding="utf-8")
         except OSError:
+            if release:
+                raise
             diff_full_path = Path("")
 
         review_path = str(Path(step_dir) / "review.json")
@@ -1088,6 +1102,7 @@ class Main2MainFlow:
                         encoding="utf-8", errors="replace")[:4000]
 
             prompt = qa_template.format(
+                **(self._release_review.inputs if release else {}),
                 step_id=step_id,
                 release_tag=release_tag,
                 vllm_path=vllm_path,
@@ -1128,6 +1143,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         output_text, new_session_id = run_opencode_review(
             prompt, log_path=qa_log, raw_path=qa_raw, stderr_path=qa_stderr,
             session_id=qa_session_id, model=model,
+            **(self._release_review.options if release else {}),
         )
         if not output_text.strip():
             ts_print(f"[adapter-qa] {step_id}: opencode produced no output")
@@ -1145,6 +1161,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         record_gate_candidate(step_dir, f"QA interface review invalid: {exc}")
                 verdict = review.get("verdict", "")
                 issues = review.get("issues", [])
+                if release and not (verdict == "pass" and review.get("issues") == []
+                                    and isinstance(review.get("evidence"), str) and review["evidence"].strip()):
+                    if not isinstance(issues, list) or not issues or not all(isinstance(i, dict) for i in issues):
+                        return ["critic: incomplete release review or no evidence"], [], new_session_id
                 runtime_issues: list[str] = []
                 style_issues: list[str] = []
                 for issue in issues:
@@ -1269,6 +1289,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             log_path=gate_dir / "opencode_shape.log",
             raw_path=gate_dir / "opencode_shape_raw.jsonl",
             stderr_path=gate_dir / "opencode_shape_stderr.log",
+            **(self._release_review.options if self.state.release_plan else {}),
             model=model,
         )
         if not review_path.exists():
@@ -1309,6 +1330,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # because "no PR" is the single most-asked question about a failed run.
         pr_url = ""
         pr_note = ""
+        self._release_stack = ExitStack()
+        self._release_review = None
         crash = ""
         try:
             # Do not treat a previous run's detected target or completed steps as inputs.
@@ -1333,7 +1356,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # 174 pushed an E501 line because the gate only ran on the
             # all-steps-passed path).  Failures enter adapter-fix mode.
             gate_passed = True
-            if self.state.current_step > 0:
+            if self.state.current_step > 0 or self.state.release_validation:
                 # Re-verify against the LAST VERIFIED vllm commit, not the
                 # target.  A step that exhausted its retries was reverted, but
                 # the vllm checkout was left on that step's commit — running
@@ -1343,7 +1366,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 # died on a mamba get_mamba_groups shape the 20 committed
                 # steps never saw).  On the all-steps-completed path
                 # last_verified_commit == the target, so this is a no-op.
-                if self.state.last_verified_commit:
+                if self.state.last_verified_commit and not self.state.release_plan:
                     run_git(self.state.vllm_path, "checkout",
                             self.state.last_verified_commit)
                     ts_print(f"[run] gate against last verified vllm "
@@ -1351,6 +1374,35 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 gate_passed = self._final_quality_gate()
                 if not gate_passed:
                     self.state.final_status = UpgradeFailed
+            if self.state.release_plan:
+                if self.state.release_validation:
+                    validation = self.state.release_validation
+                    validation["failure"] = self._gate_failure
+                    validation["status"] = "passed" if gate_passed else "blocked"
+                    if not gate_passed:
+                        raise RuntimeError("Release upgrade not validated: " +
+                                           self._gate_failure.get("detail", "final gate failed"))
+                    self.generate_final_post()
+                    try:
+                        pr_url = self.push_to_github()
+                        if not pr_url:
+                            raise RuntimeError("Release submission did not return a PR")
+                    except Exception as exc:
+                        validation["submission_error"] = f"{type(exc).__name__}: {exc}"
+                        if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.output, str):
+                            if exc.output.startswith("https://github.com/") and "/pull/" in exc.output:
+                                validation["submission"] = exc.output.strip()
+                        raise
+                    validation["submission"] = pr_url
+                    self._monitor_pr_ci(pr_url)
+                    remote = validation.get("remote_ci", "not verified")
+                    status = "validated" if pr_url == "SKIP_PUSH" else (
+                        "completed" if remote == "green" else "submitted")
+                    (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(json.dumps(dict(
+                        status=status, steps_completed=1, steps_total=1, release=self.state.release_plan,
+                        old_commit=self.state.base_commit, new_commit=self.state.base_commit, remote_ci=remote,
+                        reached_commit=self.state.base_commit)), encoding="utf8")
+                return
             self.generate_final_post()
             # Persist adaptation lessons (E2E fix rounds) back to vllm-report
             # before push — the clone is recreated every run, so unsaved
@@ -1387,10 +1439,23 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # "steps=0/0, kickoff produced no structured status" (run
             # 49610608086).  Record why before propagating.
             crash = f"{type(exc).__name__}: {exc}"
+            if self.state.release_validation:
+                if not self.state.release_validation.get("failure"):
+                    self.state.release_validation["failure"] = {"kind": "interrupted", "detail": crash}
             raise
         finally:
-            self._ensure_final_status_on_crash(crash)
-            emit_run_summary(self.state, pr_url=pr_url, pr_note=pr_note)
+            with self._release_stack:
+                # No remote draft and no publishable patch for an incomplete release.
+                if crash and self.state.release_plan and self._release_review is not None:
+                    try:
+                        self.generate_final_post(release_error=crash)
+                    except Exception as exc:
+                        ts_print(f"[release] failed to render blocked preview: {type(exc).__name__}")
+                self._ensure_final_status_on_crash(crash)
+                if self.state.release_validation:
+                    (WORKSPACE_DIR / RELEASE_VALIDATION_FILE).write_text(
+                        json.dumps(self.state.release_validation, ensure_ascii=False, indent=2), encoding="utf8")
+                emit_run_summary(self.state, pr_url=pr_url, pr_note=pr_note)
 
     def _ensure_final_status_on_crash(self, crash: str) -> None:
         """Write a fallback final_status.json when the run died mid-flight."""
@@ -1459,7 +1524,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 self.state.vllm_ascend_path,
                 str(WORKSPACE_DIR),
                 session_id=self.state.session_id,
+                **({"observe_only": True} if self.state.release_plan else {}),
             )
+            if self.state.release_plan:
+                self.state.release_validation["remote_ci"] = result["status"]
             if result.get("session_id"):
                 self.state.session_id = result["session_id"]
         except Exception as exc:
@@ -1491,6 +1559,26 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             self.state.release_only = True
         if self.state.release_only and self.state.target_commit:
             raise ValueError("Release-only mode requires a fixed development commit")
+
+    @staticmethod
+    def _model_config() -> dict:
+        deepseek_provider: dict = {
+            "models": {
+                # The flow default and the workflow's MAIN2MAIN_MODEL
+                # default both need a catalog entry.
+                "deepseek-flash": {},
+                "deepseek-v4.1-flash": {},
+            }
+        }
+        api_base = os.getenv("AI_REVIEW_API", "").strip()
+        if api_base:
+            deepseek_provider["options"] = {"baseURL": api_base}
+        return {
+            "$schema": "https://opencode.ai/config.json",
+            "provider": {
+                "deepseek": deepseek_provider
+            },
+        }
 
     def _prepare_runtime(self):
         # Fix pre-commit hook permissions: git doesn't track +x, so gitleaks.sh
@@ -1536,22 +1624,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # OPENCODE_CONFIG points at this file, so it takes precedence
             # over the global opencode config; the provider baseURL belongs
             # here too when AI_REVIEW_API names a gateway.
-            deepseek_provider: dict = {
-                "models": {
-                    # The flow default and the workflow's MAIN2MAIN_MODEL
-                    # default both need a catalog entry.
-                    "deepseek-flash": {},
-                    "deepseek-v4.1-flash": {},
-                }
-            }
-            api_base = os.getenv("AI_REVIEW_API", "").strip()
-            if api_base:
-                deepseek_provider["options"] = {"baseURL": api_base}
             opencode_config = {
-                "$schema": "https://opencode.ai/config.json",
-                "provider": {
-                    "deepseek": deepseek_provider
-                },
+                **self._model_config(),
                 "mcp": {
                     "vllm-report": {
                         "type": "local",
@@ -1985,7 +2059,14 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             step = self.state.steps[self.state.current_step]
             step_id = step["id"]
 
-            if not self._ai_analysis():
+            adapted = self._ai_analysis()
+            if self.state.release_plan:
+                if not adapted:
+                    raise RuntimeError("Release upgrade not validated: adaptation or review failed")
+                self.state.release_validation = dict(status="incomplete", plan=self.state.release_plan,
+                                                     rounds=[], hardware="not run", smoke="not run", e2e="not run")
+                return
+            if not adapted:
                 # Adaptation could not pass pre_ci + critic after 5 attempts.
                 # Discard the broken working-tree changes and fall through to
                 # generate_final_post / push with whatever passed in prior steps.
@@ -2452,6 +2533,125 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             return "", f"{base_note} (backup branch {branch})"
         return "", f"{base_note} (backup branch not pushed)"
 
+    @staticmethod
+    def _copy_release_build(source: Path, target: Path, commit: str) -> int:
+        """Populate a fresh plugin worktree without sharing writable build files."""
+        for repo in (source, target):
+            if run_git(repo, "rev-parse", "HEAD").strip() != commit:
+                raise ValueError("Plugin commit changed before copying build outputs")
+        # Editable installs leave these outside Git. In particular, CPU UT
+        # temporarily rewrites _build_info.py, so never link it to the checkout.
+        outputs = run_git(source, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
+                          "vllm_ascend/_build_info.py", ":(glob)vllm_ascend/*.so",
+                          "vllm_ascend/lib/", "vllm_ascend/_cann_ops_custom/vendors/")
+        files = list(filter(None, outputs.split("\0")))
+        if ((target / "vllm_ascend/device/device_config.py").is_file()
+                and "vllm_ascend/_build_info.py" not in files):
+            raise ValueError("Missing ignored vllm_ascend/_build_info.py; build the plugin before Tag validation")
+        for name in files:
+            src, dst = source / name, target / name
+            if (src.resolve() != src.absolute() or dst.resolve() != dst.absolute()
+                    or not src.is_file() or dst.exists()):
+                raise ValueError(f"Unsafe plugin build output: {name}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        if files and run_git(target, "status", "--porcelain", "--untracked-files=all"):
+            raise ValueError("Plugin build outputs must stay outside the release patch")
+        return len(files)
+
+    def _prepare_release_tests(self) -> None:
+        """Keep development imports local; the smoke runner temporarily selects the target."""
+        validation = self.state.release_validation
+        for key, value in (("PYTHONPATH", os.pathsep.join((self.state.vllm_ascend_path, self.state.vllm_path,
+                                                           os.getenv("PYTHONPATH", ""))).rstrip(os.pathsep)),
+                           ("VLLM_VERSION", None), ("PYTHONDONTWRITEBYTECODE", "1")):
+            if key in os.environ:
+                self._release_stack.callback(os.environ.__setitem__, key, os.environ[key])
+            else:
+                self._release_stack.callback(os.environ.pop, key, None)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        if os.getenv("SKIP_E2E_TEST", "").lower() == "true":
+            validation["hardware"] = "SKIP_E2E_TEST"
+        elif os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or os.getenv("MAIN2MAIN_REMOTE_HOST"):
+            validation["hardware"] = "remote checkout not verified"
+        else:
+            try:
+                free, total = detect_free_npu_chips()
+                validation["hardware"] = "available" if free and total else "no free NPU"
+                if free and "ASCEND_RT_VISIBLE_DEVICES" not in os.environ:
+                    self._release_stack.callback(os.environ.pop, "ASCEND_RT_VISIBLE_DEVICES", None)
+                    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, free))
+            except (NpuProbeUnavailable, OSError, subprocess.SubprocessError) as exc:
+                validation["hardware"] = f"NPU unavailable ({type(exc).__name__})"
+
+    def _release_gate_options(self) -> dict:
+        if not self.state.release_validation:
+            return {}
+        return dict(release_upgrade=True, verified_commit=self.state.release_plan["release_commit"])
+
+    def _record_release_round(self, directory: Path, scope: dict | None, passed: bool) -> bool:
+        """Preserve the original gate report before the next attempt replaces it."""
+        report = json.loads((directory / "quality_gate.json").read_text("utf8"))
+        rounds = self.state.release_validation["rounds"]
+        rounds.append(report)
+        report["patch"] = self._working_tree_diff_sha(self.state.vllm_ascend_path)
+        checks = report["checks"]
+        ut = next(c for c in checks if c["name"] == "ut")
+        lanes = ut.get("lanes", [])
+        failed = [c for c in checks if not c["passed"]]
+        if bool(scope) != report["reduced"] or passed != report["all_passed"]:
+            raise RuntimeError("Inconsistent release validation report")
+        if passed and not scope and {item["lane"] for item in lanes} != {"main", "release"}:
+            raise RuntimeError("Missing dual-version execution evidence")
+        if any(c.get("harness_error") for c in failed):
+            report["classification"] = "environment or tool"
+            report["causes"] = sorted({item["problem"].split(":")[0] for item in lanes if item.get("problem")}
+                                      or {"not run" if any(c.get("skipped") for c in failed) else "tool"})
+            details = [item["problem"] for item in lanes if item.get("problem")]
+            self._record_gate_failure("static", "; ".join(details) or "Required check unavailable",
+                                      failed_checks=report["failed_checks"], gate_dir=directory)
+            return False
+        nodes = report["failed_ut_nodes"]
+        if passed or not nodes:
+            return True
+
+        # Reproduce on a clean copy at this run's original plugin commit and old pin.
+        # Never waive a target failure based on the old release's allowlist.
+        record = self._release_review.record
+        repo = Path(record["plugin_path"])
+        base = self._prepare_release_worktree(None, directory / "baseline", record["plugin_commit"], repo)
+        try:
+            self._copy_release_build(repo, base, record["plugin_commit"])
+            prior = check_ut(base, self.state.vllm_path, record["sources"]["old"]["path"],
+                             record["plan"]["old_tag"][1:], node_ids=nodes, release_upgrade=True,
+                             verified_commit=record["plan"]["old_commit"],
+                             log_path=directory / RELEASE_BASELINE_LOG, lanes_parallel=False)
+        finally:
+            self._cleanup_release_worktree(base, repo)
+        report["baseline"] = prior
+        if prior.get("harness_error") or prior.get("skipped") or not prior.get("lanes"):
+            report["classification"] = "baseline unavailable"
+            self._record_gate_failure("static", "Cannot establish original failures", gate_dir=directory)
+            return False
+        original = {(item["lane"], node, line) for item in prior["lanes"] for node, line in item["failures"].items()}
+        failures = [dict(lane=lane["lane"], node=node,
+                         origin="pre-existing" if (lane["lane"], node, message) in original else "new")
+                    for lane in lanes for node, message in lane["failures"].items()]
+        report["failures"] = failures
+        new = sorted({item["node"] for item in failures if item["origin"] == "new"})
+        if not new:
+            report["classification"] = "pre-existing"
+            self._record_gate_failure("static", "Failure reproduced before adaptation",
+                                      failed_ut_nodes=nodes, gate_dir=directory)
+            return False
+        report["classification"] = "mixed" if any(f["origin"] != "new" for f in failures) else "new failure"
+        report["repair_nodes"] = new
+        (directory / "quality_gate.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+        return True
+
     def _final_quality_gate(self) -> bool:
         """Run format + mypy on final diff; fix + re-run e2e on failure.
 
@@ -2491,9 +2691,14 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         ascend_path = self.state.vllm_ascend_path
         vllm_path = self.state.vllm_path
         # Use a dedicated dir under workspace for quality_gate artifacts.
-        gate_dir = WORKSPACE_DIR / "quality_gate"
+        validation = self.state.release_validation
+        gate_dir = (self._release_review.plugin.parent if validation else WORKSPACE_DIR) / "quality_gate"
         gate_dir.mkdir(parents=True, exist_ok=True)
         self._gate_failure = {}
+        if validation:
+            self._release_review.verify_review()
+            self._prepare_release_tests()
+
         try:
             (gate_dir / GATE_STATUS_FILE).unlink(missing_ok=True)
         except OSError:
@@ -2609,7 +2814,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     release_tag=self.state.release_tag,
                     vllm_release_path=self._release_gate_path(),
                     scope=gate_scope,
+                    **self._release_gate_options(),
                 )
+                if validation:
+                    self._release_review.verify_review()
+                    if not self._record_release_round(gate_dir, gate_scope, passed):
+                        break
                 if not passed:
                     error_logs = new_error_logs
                     failed_checks, failed_ut_nodes = self._gate_failure_fields(
@@ -2711,7 +2921,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     # Reduced round went green: the checks it skipped (and
                     # the UT cases it did not re-run) are unproven on this
                     # tree, so certify with a full pass before trusting it.
-                    if os.getenv("MAIN2MAIN_GATE_CONFIRM_FULL", "1") != "0":
+                    if validation or os.getenv("MAIN2MAIN_GATE_CONFIRM_FULL", "1") != "0":
                         ts_print("[final_quality_gate] reduced round passed — "
                                  "confirming with a full certification pass on "
                                  "the same tree")
@@ -2745,6 +2955,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         "re-running it.  MAIN2MAIN_E2E_RUNTIME_SCOPE=0 "
                         "re-arms on any edit.")
 
+            if validation and (validation["hardware"] != "available" or not extended_e2e_enabled):
+                reason = validation["hardware"] if extended_e2e_enabled else "extended E2E disabled"
+                self._record_gate_failure("e2e", f"Hardware validation not run: {reason}", gate_dir=gate_dir)
+                break
             if need_regression_e2e:
                 if not extended_e2e_enabled:
                     # Legacy fallback (MAIN2MAIN_EXTENDED_E2E=0): the old
@@ -2808,6 +3022,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         e2e_attempts_left -= 1
                         e2e = self._run_gate_e2e(gate_dir)
                         verdict = e2e.get("status")
+                        if validation:
+                            self._release_review.verify_review()
+                            validation["e2e"] = verdict
+                            if verdict != "passed":
+                                self._record_gate_failure("e2e", f"Development E2E: {verdict}", gate_dir=gate_dir)
+                                break
                         if verdict in ("passed", "empty", "skipped",
                                        "tolerated"):
                             need_regression_e2e = False
@@ -2872,6 +3092,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             if (static_passed_sha != smoke_passed_sha
                     and static_passed_sha != smoke_suppressed_sha):
                 smoke = self._run_release_smoke(gate_dir)
+                if validation and smoke.get("skipped"):
+                    validation["smoke"] = smoke.get("reason", "not run")
+                    self._record_gate_failure("smoke", smoke.get("reason", "smoke not run"), gate_dir=gate_dir)
+                    break
                 if smoke.get("skipped"):
                     smoke_suppressed_sha = static_passed_sha
                 elif not smoke["passed"]:
@@ -2880,6 +3104,13 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     ts_print("[final_quality_gate] release smoke failed - "
                              "retrying once on the same tree (flake check)")
                     smoke = self._run_release_smoke(gate_dir)
+                if validation:
+                    self._release_review.verify_review()
+                    validation["smoke"] = ("not run" if smoke.get("skipped") else
+                                           "passed" if smoke.get("passed") else "failed")
+                    if smoke.get("skipped"):
+                        self._record_gate_failure("smoke", smoke.get("reason", "smoke not run"), gate_dir=gate_dir)
+                        break
                 if not smoke.get("skipped"):
                     if smoke["passed"]:
                         smoke_passed_sha = static_passed_sha
@@ -2939,7 +3170,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             fix_rounds_left -= 1
                             continue
 
-            if fixes_applied:
+            if validation:
+                self._release_review.verify_review()
+                if validation["e2e"] != "passed" or validation["smoke"] != "passed":
+                    self._record_gate_failure("smoke", "Incomplete hardware coverage", gate_dir=gate_dir)
+                    break
+            if fixes_applied and not validation:
                 # A fix round succeeded — record the failure knowledge
                 # (version guards, test isolation, etc.) so future runs
                 # fix the same gate failure in one pass.
@@ -2962,7 +3198,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                      f"({n_lines} lines) with gate fixes")
             return True
 
-        ts_print("\n[final_quality_gate] budgets exhausted, still failing")
+        ts_print("\n[final_quality_gate] stopped without passing" if validation else
+                 "\n[final_quality_gate] budgets exhausted, still failing")
         if not self._gate_failure:
             self._record_gate_failure(
                 "static", "final quality gate failed after fix rounds",
@@ -3035,6 +3272,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             ts_print("[gate_e2e] SKIP_E2E_TEST=true, skipping")
             return {"status": "skipped", "reason": "SKIP_E2E_TEST"}
 
+        if self.state.release_validation:
+            ok, reason = self._release_lane_probe("", self.state.vllm_path)
+            if not ok:
+                return {"status": "wrong development runtime", "reason": reason}
         gate_vllm_commit = (self.state.last_verified_commit
                             or self.state.cur_vllm_commit)
         result_out: dict = {"rounds": [], "fix_actions": [], "statics": [],
@@ -3126,8 +3367,16 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # The wide policy subtracts the step allowlist. Restore the
             # required coverage AFTER pruning, even for an empty set.
             step_cases, deferred = self._gate_step_cases(
-                full=bool(self.state.step_e2e_tolerated) and not self.state.last_step_e2e_passed)
-            cases = list(dict.fromkeys([*pruned["cases"], *step_cases]))
+                full=bool(self.state.release_validation) or (
+                    bool(self.state.step_e2e_tolerated) and not self.state.last_step_e2e_passed))
+            if self.state.release_validation:
+                # Tag upgrades have no preceding per-commit E2E run.
+                cases = list(dict.fromkeys([*step_cases, *pruned["cases"]]))
+                self.state.release_validation["missing_cases"] = pruned["dropped_missing"]
+                if pruned["dropped_missing"]:
+                    return {"status": "missing development tests"}
+            else:
+                cases = list(dict.fromkeys([*pruned["cases"], *step_cases]))
             if deferred:
                 result_out["step_e2e_tolerated"] = self.state.step_e2e_tolerated
                 ts_print(f"[gate_e2e] rechecking {len(deferred)} deferred "
@@ -3268,6 +3517,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     if missing:
                         result_out["missing_deferred"] = missing
                         raise RunTestsError(f"Missing deferred E2E results: {missing}")
+                    if self.state.release_validation and not self._release_suites_ran("main", pending, result):
+                        status = "incomplete"
+                        break
                     failing = sorted(
                         t for t, r in suites.items()
                         if r.get("ci_result") not in PASS_RESULTS
@@ -3334,12 +3586,16 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                  "once on the same tree (flake check)")
                         continue
                     if not failing and not collection_suites:
+                        if self.state.release_validation and pending != ordered:
+                            pending = ordered
+                            continue
                         status = "passed"
                         break
 
                     # The same-tree flake retry above is mandatory. Reproducing
                     # a baseline failure saves a repair, never a tolerance slot.
-                    if (self._e2e_history and not collection_suites and not import_blocked
+                    if (not self.state.release_validation and self._e2e_history
+                            and not collection_suites and not import_blocked
                             and len(failing) <= _gate_e2e_tolerance_limit()
                             and self._e2e_history.matches_baseline(suites, failing)):
                         result_out["baseline_matches"] = failing
@@ -3433,7 +3689,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         ascend_path=ascend_path, vllm_path=vllm_path,
                         log_dir=gate_dir / "gate-e2e-statics",
                         release_tag=self.state.release_tag,
-                        vllm_release_path=self._release_gate_path())
+                        vllm_release_path=self._release_gate_path(),
+                        **self._release_gate_options())
+                    if self.state.release_validation and not self._record_release_round(
+                            gate_dir / "gate-e2e-statics", None, static_ok):
+                        status = "static_failed"
+                        break
                     result_out["statics"].append(
                         {"tree_sha": tree_sha, "passed": static_ok})
                     if not static_ok and fix_rounds_left > 0:
@@ -3459,7 +3720,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             ascend_path=ascend_path, vllm_path=vllm_path,
                             log_dir=gate_dir / "gate-e2e-statics",
                             release_tag=self.state.release_tag,
-                            vllm_release_path=self._release_gate_path())
+                            vllm_release_path=self._release_gate_path(),
+                            **self._release_gate_options())
+                        if self.state.release_validation and not self._record_release_round(
+                                gate_dir / "gate-e2e-statics", None, static_ok):
+                            status = "static_failed"
+                            break
                         result_out["statics"].append({
                             "tree_sha": self._working_tree_diff_sha(
                                 ascend_path), "passed": static_ok})
@@ -3494,17 +3760,18 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 "budgets": {"fix_rounds": fix_rounds_left,
                             "max_min": max_min},
             }
-            # A red import-blocked suite must never be tolerated: the PR would
-            # ship a tree whose own e2e cannot even import.  Only the ones
-            # still red this round count, so a fix that cleared them keeps the
-            # ordinary tolerance budget intact.
-            residual_import_blocked = (
-                set(result_out["final"]["failing"])
-                & set(result_out.get("import_blocked") or []))
-            status = _apply_gate_e2e_tolerance(
-                status, result_out["final"]["failing"],
-                set(result_out["collection_errors"]) | residual_import_blocked,
-                result_out)
+            if not self.state.release_validation:
+                # A red import-blocked suite must never be tolerated: the PR would
+                # ship a tree whose own e2e cannot even import.  Only the ones
+                # still red this round count, so a fix that cleared them keeps the
+                # ordinary tolerance budget intact.
+                residual_import_blocked = (
+                    set(result_out["final"]["failing"])
+                    & set(result_out.get("import_blocked") or []))
+                status = _apply_gate_e2e_tolerance(
+                    status, result_out["final"]["failing"],
+                    set(result_out["collection_errors"]) | residual_import_blocked,
+                    result_out)
             result_out["status"] = status
             result_out["fixes_applied"] = bool(result_out["fix_actions"])
             result_out["statics_verified_sha"] = statics_verified_sha
@@ -3685,7 +3952,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         edit.  The gate prompt carries the failing logs, so it needs no
         inherited conversation.
         """
-        return run_opencode_adapter({
+        validation = self.state.release_validation
+        if validation:
+            self._release_review.begin_attempt()
+        result = run_opencode_adapter({
+            **(dict(self._release_review.inputs, release_options=self._release_review.options) if validation else {}),
             "step_id": "final-quality-gate",
             "previous_step_id": "",
             "previous_step_summary_path": "",
@@ -3716,6 +3987,23 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 "prior lessons matching these failures before fixing."
             ),
         }, session_id="")
+        if validation:
+            if result.fatal_reason:
+                raise RuntimeError("Release repair adapter unavailable")
+            self._release_review.reconcile()
+            step = self.state.steps[self.state.current_step]
+            folder = self._release_review.plugin.parent
+            issues, style, _ = self._run_adapter_qa(
+                ascend_path=self.state.vllm_ascend_path, vllm_path=self.state.vllm_path,
+                step_id=step["id"], step_dir=str(folder), release_tag=self.state.release_tag,
+                upstream_patch_path=str(folder / VLLM_GIT_PATCH_FILE),
+                vllm_release_path=self.state.vllm_release_path)
+            self._release_review.verify_review()
+            if issues or style:
+                raise RuntimeError("Release repair rejected by independent review")
+            self._capture_step_patch(self.state.vllm_ascend_path, folder, step["id"])
+            self.state.changed_files = run_git(self.state.vllm_ascend_path, "diff", "--name-only", "HEAD").splitlines()
+        return result
 
     def _record_gate_adapter_unavailable(self, gate_dir: Path,
                                         reason: str) -> None:
@@ -3778,15 +4066,39 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             "print(vllm.__file__)\n"
             f"print(vllm_version_is('{version}'))\n"
         )
+        env = {**os.environ, "VLLM_VERSION": version}
+        validation = self.state.release_validation
+        if validation:
+            if not tag:
+                env.pop("VLLM_VERSION", None)
+            code = (
+                "import vllm, vllm_ascend, json, os\n"
+                "from vllm_ascend.utils import vllm_version_is\n"
+                "print(json.dumps(dict(vllm_file=vllm.__file__, plugin_file=vllm_ascend.__file__, "
+                "version=vllm.__version__, override=os.getenv('VLLM_VERSION', ''), "
+                f"predicate=vllm_version_is({self.state.release_tag!r}))))\n"
+            )
         try:
             proc = subprocess.run(
                 [sys.executable, "-c", code],
-                capture_output=True, text=True, timeout=120,
-                env={**os.environ, "VLLM_VERSION": version},
+                capture_output=True, text=True, timeout=120, env=env,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, f"probe did not run: {exc}"
         lines = (proc.stdout or "").strip().splitlines()
+        if validation:
+            try:
+                loaded = json.loads(lines[-1])
+                actual = loaded["version"].split("+")[0].removeprefix("v")
+                ok = (proc.returncode == 0 and actual and loaded["override"] == version
+                      and Path(loaded["vllm_file"]).resolve().is_relative_to(Path(release_path).resolve() / "vllm")
+                      and Path(loaded["plugin_file"]).resolve().is_relative_to(
+                          self._release_review.plugin.resolve() / "vllm_ascend")
+                      and (not tag or (actual in (version, "dev") and loaded["predicate"] is True)))
+            except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+                return False, "Source import or version probe failed"
+            validation["release_probe" if tag else "main_probe"] = loaded
+            return bool(ok), json.dumps(loaded)
         vllm_file = lines[0].strip() if lines else ""
         predicate = lines[1].strip() if len(lines) > 1 else ""
         in_tree = os.path.realpath(vllm_file).startswith(
@@ -3795,6 +4107,15 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         detail = (f"vllm={vllm_file or '<import failed>'} "
                   f"version_is={predicate or (proc.stderr or '').strip()[-120:]}")
         return ok, detail
+
+    def _release_suites_ran(self, lane: str, requested: list[str], result: dict) -> bool:
+        suites = result.get("suite_results", {})
+        outcomes = {name: suites.get(name, {}).get("ci_result", "not run") for name in requested}
+        self.state.release_validation.setdefault("suites", []).append(dict(lane=lane, outcomes=outcomes))
+        if result.get("can_commit") and any(value == "failed" for value in outcomes.values()):
+            return False
+        return bool(outcomes) and not result.get("device_skipped") and all(
+            value in ("passed", "precision_pass", "failed") for value in outcomes.values())
 
     def _run_release_smoke(self, gate_dir: Path) -> dict:
         """Run the release-tag e2e smoke against the pinned release tree.
@@ -3834,8 +4155,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
         saved_pythonpath = os.environ.get("PYTHONPATH", "")
         saved_vllm_version = os.environ.get("VLLM_VERSION", "")
+        separator = os.pathsep if self.state.release_validation else ":"
         os.environ["PYTHONPATH"] = (
-            f"{release_path}:{saved_pythonpath}" if saved_pythonpath
+            f"{release_path}{separator}{saved_pythonpath}" if saved_pythonpath
             else release_path)
         # vllm_version_is reads VLLM_VERSION first (vllm_ascend/utils.py);
         # without it the engine would import the release tree but still
@@ -3900,6 +4222,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             else:
                 os.environ.pop("VLLM_VERSION", None)
 
+        if self.state.release_validation:
+            if not self._release_suites_ran("release", smoke_cases, result):
+                return {"skipped": True, "reason": "Missing release smoke results"}
         test_passed = result.get("can_commit", False)
         ts_print(f"[final_quality_gate] release smoke: "
                  f"{'PASSED' if test_passed else 'FAILED'}")
@@ -3935,6 +4260,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            # Match Windows tracebacks and pytest locations against Git paths.
+            text = text.replace("\\", "/")
             for m in _SMOKE_TRACEBACK_FILE_RE.finditer(text):
                 raw = m.group(1)
                 p = Path(raw)
@@ -4020,60 +4347,69 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             }, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8")
 
+    def _prepare_release_step(self, step: dict, step_dir: Path) -> None:
+        plan = self.state.release_plan
+        plugin = Path(self.state.vllm_ascend_path).resolve()
+        upstream = Path(self.state.vllm_path).resolve()
+        report = step_dir / RELEASE_INVENTORY_FILE
+        record = dict(plan=plan, plugin_path=str(plugin), sources={}, status="failed")
+        try:
+            head = run_git(plugin, "rev-parse", "HEAD").strip()
+            dirty = run_git(plugin, "status", "--porcelain")
+            record.update(plugin_commit=head, dirty=bool(dirty))
+            if run_git(plugin, "status", "--porcelain", "--untracked-files=no"):
+                raise ValueError("Tracked plugin changes: use a clean checkout")
+            cleanup = self._release_stack
+            for name, repo, tag, commit in (
+                ("main", upstream, None, plan["base_commit"]),
+                ("old", upstream, plan["old_tag"], plan["old_commit"]),
+                ("new", upstream, plan["target_tag"], plan["release_commit"]),
+                ("plugin", plugin, None, head),
+            ):
+                tree = self._prepare_release_worktree(tag, step_dir / name, commit, repo)
+                cleanup.callback(self._cleanup_release_worktree, tree, repo)
+                record["sources"][name] = dict(path=str(tree), commit=commit)
+            # Only the detached plugin copy is writable. The original checkout
+            # remains usable when an incomplete adaptation must be retried.
+            target = step_dir / "plugin"
+            record["build_files"] = self._copy_release_build(plugin, target, head)
+            pins = _extract_from_conf_py(target)
+            if pins["base_commit"] != plan["base_commit"] or pins["compat_tag"] != plan["old_tag"][1:]:
+                raise ValueError("Plugin pins changed after detection")
+            pin_file = target / ".github/vllm-main-verified.commit"
+            if not pin_file.exists():
+                pin_file = target / "docs/source/conf.py"
+            original = pin_file.read_bytes()
+            record["update"] = run_update(target, plan["old_tag"], plan["target_tag"],
+                                          inventory=record)
+            if pin_file.read_bytes() != original or (target / RELEASE_MARKER).read_text(
+                    encoding="utf8").strip() != plan["target_tag"]:
+                raise ValueError("Incorrect plugin pins after release update")
+            if run_git(plugin, "rev-parse", "HEAD").strip() != head or run_git(
+                    plugin, "status", "--porcelain", "--untracked-files=no"):
+                raise ValueError("Plugin changed while preparing release")
+            record["status"] = "prepared"
+            for key, value in (("vllm_path", step_dir / "main"), ("vllm_release_path", step_dir / "new"),
+                               ("vllm_ascend_path", target), ("original_ascend_ref", head)):
+                cleanup.callback(setattr, self.state, key, getattr(self.state, key))
+                setattr(self.state, key, str(value))
+            self._release_review = ReleaseReview(step_dir, record, pin_file, original, self._model_config())
+            step["release_files"] = record["update"]["files_updated"]
+        except BaseException as exc:
+            record["error"] = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+            raise
+        finally:
+            report.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf8")
+
     def _ai_analysis(self) -> bool:
         step = self.state.steps[self.state.current_step]
         step_id = step["id"]
         step_dir = WORKSPACE_DIR / STEPS_DIR / step_id
 
-        if self.state.release_plan:
-            plan = self.state.release_plan
-            plugin = Path(self.state.vllm_ascend_path).resolve()
-            upstream = Path(self.state.vllm_path).resolve()
-            report = step_dir / RELEASE_INVENTORY_FILE
-            record = dict(plan=plan, plugin_path=str(plugin), sources={}, status="failed")
-            try:
-                head = run_git(plugin, "rev-parse", "HEAD").strip()
-                dirty = run_git(plugin, "status", "--porcelain")
-                record.update(plugin_commit=head, dirty=bool(dirty))
-                if run_git(plugin, "status", "--porcelain", "--untracked-files=no"):
-                    raise ValueError("Tracked plugin changes: use a clean checkout")
-                with ExitStack() as cleanup:
-                    for name, repo, tag, commit in (
-                        ("main", upstream, None, plan["base_commit"]),
-                        ("old", upstream, plan["old_tag"], plan["old_commit"]),
-                        ("new", upstream, plan["target_tag"], plan["release_commit"]),
-                        ("plugin", plugin, None, head),
-                    ):
-                        tree = self._prepare_release_worktree(tag, step_dir / name, commit, repo)
-                        cleanup.callback(self._cleanup_release_worktree, tree, repo)
-                        record["sources"][name] = dict(path=str(tree), commit=commit)
-                    # Only the detached plugin copy is writable. The original checkout
-                    # remains usable when an incomplete adaptation must be retried.
-                    target = step_dir / "plugin"
-                    pins = _extract_from_conf_py(target)
-                    if pins["base_commit"] != plan["base_commit"] or pins["compat_tag"] != plan["old_tag"][1:]:
-                        raise ValueError("Plugin pins changed after detection")
-                    pin_file = target / ".github/vllm-main-verified.commit"
-                    if not pin_file.exists():
-                        pin_file = target / "docs/source/conf.py"
-                    original = pin_file.read_bytes()
-                    record["update"] = run_update(target, plan["old_tag"], plan["target_tag"],
-                                                  inventory=record)
-                    if pin_file.read_bytes() != original or (target / RELEASE_MARKER).read_text(
-                            encoding="utf8").strip() != plan["target_tag"]:
-                        raise ValueError("Incorrect plugin pins after release update")
-                    if run_git(plugin, "rev-parse", "HEAD").strip() != head or run_git(
-                            plugin, "status", "--porcelain", "--untracked-files=no"):
-                        raise ValueError("Plugin changed while preparing release")
-                    self._capture_step_patch(str(target), step_dir, step_id)
-                record["status"] = "preview_only"
-                step["release_files"] = record["update"]["files_updated"]
-            except BaseException as exc:
-                record["error"] = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
-                raise
-            finally:
-                report.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf8")
-            raise RuntimeError("Release upgrade not validated: marker preview only, AI adaptation pending")
+        release = self.state.release_plan
+        if release and not self.state.retry_count:
+            step_dir = step_dir.resolve()
+            self._prepare_release_step(step, step_dir)
 
         # Skip opencode adaptation when upstream_patch is empty (no vllm/ code
         # changes in this step) — but ONLY on the first attempt (retry_count==0).
@@ -4082,6 +4418,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # normal adapter fix-mode loop so the adapter CAN fix the baseline code.
         upstream_patch = step.get("upstream_patch", "")
         if os.getenv("SKIP_AI_ANALYSIS", "false").lower() == "true":
+            if release:
+                raise RuntimeError("Release upgrade not validated: cannot skip AI")
             ts_print(f"[ai_analysis] {step_id}: SKIP_AI_ANALYSIS=true, skipping")
             vllm_path = self.state.vllm_path
             ascend_path = self.state.vllm_ascend_path
@@ -4100,7 +4438,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # the retry (retry_count > 0) will fall through to the normal adapter
         # fix-mode loop so the adapter can fix the baseline bug.
         report = self._load_interface_report()
-        if not upstream_patch.strip() and self.state.retry_count == 0 and not (report and report.roots):
+        if not release and not upstream_patch.strip() and self.state.retry_count == 0 and not (report and report.roots):
             ts_print(f"[ai_analysis] {step_id}: no vllm/ code changes, skipping adaptation")
             vllm_path = self.state.vllm_path
             ascend_path = self.state.vllm_ascend_path
@@ -4143,7 +4481,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         vllm_path = self.state.vllm_path
         ascend_path = self.state.vllm_ascend_path
 
-        if self.state.retry_count == 0:
+        if not release and self.state.retry_count == 0:
             run_git(vllm_path, "checkout", step["end_commit"])
             ts_print(f"[ai_analysis] {step_id}: vllm checked out to {step['end_commit'][:8]}")
 
@@ -4158,7 +4496,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                       f"{ref_result['files_updated']}")
             except ValueError:
                 ts_print(f"[ai_analysis] {step_id}: commit ref already updated, skipping")
-        else:
+        elif self.state.retry_count:
             ts_print(f"[ai_analysis] {step_id}: retry count {self.state.retry_count}, \
  skipping to fix mode")
 
@@ -4232,7 +4570,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # round (attempt-2) plus the closing rounds.
         for attempt in range(1, 6):
             role = "adapter-fix" if error_logs else "adapter"
-            if role == "adapter-fix":
+            if role == "adapter-fix" and not release:
                 # Targeted upstream diff (runtime paths only) — the full
                 # upstream patch is skipped when large; a focused diff makes
                 # the change surface visible so no-op claims need evidence
@@ -4254,7 +4592,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # before/after sha tells "the adapter never ran" from "it ran
             # and changed nothing".
             tree_sha_before = self._working_tree_diff_sha(ascend_path)
+            if release:
+                self._release_review.begin_attempt()
             adapt_result = run_opencode_adapter({
+                **(dict(self._release_review.inputs, release_options=self._release_review.options) if release else {}),
                 "step_id": step_id,
                 "previous_step_id": previous_step_id,
                 "previous_step_summary_path": str(previous_step_summary_path),
@@ -4280,7 +4621,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 self.state.session_id = adapt_result.session_id
 
             fatal = getattr(adapt_result, "fatal_reason", "")
-            if fatal and (not adapt_result.modified_files
+            if fatal and (release or not adapt_result.modified_files
                           or self._working_tree_diff_sha(ascend_path)
                           == tree_sha_before):
                 # The adapter never ran (context limit / non-retryable API
@@ -4303,6 +4644,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # passed back via error_logs so the next attempt knows the rule
             # (run 32101793062: adapter rewrote dspark golden values to the
             # measured failure — a test relaxation, not an adaptation).
+            if release:
+                self._release_review.check_scope()
             reverted_tests = _revert_e2e_test_edits(ascend_path)
             if reverted_tests:
                 warning = (
@@ -4508,6 +4851,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 # 4 full pre_ci rounds for nothing.
                 failed_checks = [c for c in check_result.get("checks", [])
                                  if not c["passed"]]
+                if release and any(c.get("harness_error") or c.get("name") == "torch_import_health"
+                                   for c in failed_checks):
+                    self.state.release_validation = dict(status="blocked", plan=release, rounds=[],
+                                                         hardware="not run", e2e="not run", smoke="not run",
+                                                         precheck_errors=failures)
+                    raise RuntimeError("Release upgrade not validated: pre-check environment unavailable")
                 if failed_checks and all(
                         c.get("harness_error", False) for c in failed_checks):
                     ts_print(f"[ai_analysis] {step_id}: pre_ci failed on "
@@ -4522,6 +4871,15 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # adapter-qa: logic review — only when pre_ci passed.
             # If pre_ci found mechanical issues the attempt will retry anyway,
             # so reviewing broken code is wasted time.
+            if pre_ci_passed and release:
+                try:
+                    self._release_review.reconcile()
+                except ValueError as exc:
+                    review_path = step_dir / ADAPTER_QA_FILE
+                    review_path.write_text(str(exc), encoding="utf8")
+                    error_logs = [str(review_path)]
+                    review_passed = False
+                    continue
             if pre_ci_passed:
                 review_issues, style_issues, new_qa_sid = self._run_adapter_qa(
                     ascend_path=ascend_path,
@@ -4535,7 +4893,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 )
                 if new_qa_sid:
                     self.state.qa_session_id = new_qa_sid
-                review_passed = not review_issues
+                if release:
+                    self._release_review.verify_review()
+                review_passed = not review_issues and not (release and style_issues)
             else:
                 review_issues = []
                 style_issues = []
@@ -4575,7 +4935,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 style_rework_used = True
                 ts_print(f"[ai_analysis] {step_id}: maintainability rework "
                          f"round (1 of 1) — shape issues fed back to adapter-fix")
-            if pre_ci_passed and (review_passed or attempt >= 2) and not style_pending:
+            if pre_ci_passed and (review_passed or (not release and attempt >= 2)) and not style_pending:
                 if not review_passed:
                     ts_print(f"[ai_analysis] {step_id}: critic still has issues after "
                              f"1 fix round — proceeding to e2e anyway")
@@ -4587,7 +4947,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                              f"round — recorded for the PR body")
                 break
 
-        if pre_ci_passed and attempt >= 2 and last_failed_check is not None:
+        if release and not (pre_ci_passed and review_passed):
+            self.state.test_errors = error_logs
+            return False
+        if not release and pre_ci_passed and attempt >= 2 and last_failed_check is not None:
             # pre_ci recovered after >=1 failed attempt — the fix knowledge
             # (which contract drifted, which checks) belongs in the lesson KB,
             # same as e2e/gate recoveries (run 33976675052 step-1 and
@@ -5054,7 +5417,23 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             })
         return items
 
-    def generate_final_post(self):
+    def generate_final_post(self, *, release_error=""):
+        if self.state.release_plan:
+            review = self._release_review
+            patch = WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE
+            if release_error:
+                patch.unlink(missing_ok=True)
+            else:
+                if self.state.release_validation.get("status") != "passed":
+                    raise RuntimeError("Release validation pending")
+                review.verify_review()
+                checked = (WORKSPACE_DIR / "gate_final_patch").read_bytes()
+                if checked != review.snapshot[0]:
+                    raise RuntimeError("Final quality gate patch differs from review")
+                patch.write_bytes(checked)
+            summary = render_release_preview(review, self.state.release_validation, release_error)
+            (WORKSPACE_DIR / FINAL_SUMMARY_FILE).write_text(summary, encoding="utf8")
+            return
         # The last successful step's patch is cumulative: git diff HEAD after all
         # successful adaptations. Prefer its cumulative summary, and fall back to
         # concatenating available step summaries if the last one is missing.
@@ -5497,8 +5876,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             ts_print("[push] PUSH_TO_GITHUB is not true, skipping.")
             return "SKIP_PUSH"
 
+        release = self.state.release_plan
         github_repo = os.getenv("GITHUB_REPO", "")
-        if not github_repo:
+        if not release and not github_repo:
             ts_print("[push] GITHUB_REPO is empty, cannot create PR.")
             return "SKIP_PUSH"
         # PR target, overridable separately from GITHUB_REPO (which also
@@ -5506,7 +5886,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # PR must target a repo sharing history with the head fork —
         # vllm-project/vllm-ascend in production — while the validation
         # fork points GITHUB_REPO elsewhere.
-        github_repo = os.getenv("PR_REPO", "") or github_repo
+        pr_repo = os.getenv("PR_REPO", "")
+        if release and not pr_repo.strip():
+            raise ValueError("Release publishing requires an explicit PR_REPO")
+        github_repo = pr_repo or github_repo
 
         head_fork = os.getenv("HEAD_FORK", "")
         draft = os.getenv("PR_DRAFT", "false").lower() == "true"
@@ -5514,17 +5897,27 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         labels = [lbl.strip() for lbl in labels_str.split(",") if lbl.strip()]
         branch_name = os.getenv("PR_BRANCH_NAME", "")
 
+        if release:
+            labels = [label for label in labels if label.casefold() != "main2main"]
+            if self.state.release_validation.get("status") != "passed":
+                raise RuntimeError("Cannot submit a release without validation")
+            self._release_review.verify_review()
+            if (WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE).read_bytes() != self._release_review.snapshot[0]:
+                raise RuntimeError("Release patch changed after validation")
+            preview = render_release_preview(self._release_review, self.state.release_validation, "")
+            if (WORKSPACE_DIR / FINAL_SUMMARY_FILE).read_text(encoding="utf8") != preview:
+                raise RuntimeError("Release preview changed after validation")
         return push_and_create_pr(
             ascend_path=Path(self.state.vllm_ascend_path),
             github_repo=github_repo,
             patch_path=WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE,
             summary_path=WORKSPACE_DIR / FINAL_SUMMARY_FILE,
-            old_commit=self.state.base_commit,
+            old_commit=release["old_tag"] if release else self.state.base_commit,
             # Title the PR by the verified range end, not the target: in
             # partial mode the target was attempted but never verified
             # (run 33944487577).  Same expression as reached_commit in
             # final_status.json.
-            new_commit=(self.state.last_verified_commit
+            new_commit=release["target_tag"] if release else (self.state.last_verified_commit
                         or self.state.cur_vllm_commit
                         or self.state.target_commit),
             head_fork=head_fork,
@@ -5532,4 +5925,5 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             labels=labels,
             branch_name=branch_name,
             base_ref=self.state.original_ascend_ref,
+            **({"reviewed_patch": self._release_review.snapshot[0], "update_baseline": False} if release else {}),
         )

@@ -397,10 +397,13 @@ def test_smoke_failure_files_normalizes_and_excludes(monkeypatch, tmp_path):
         f'  File "{tmp_path}/vllm_ascend/worker/block_table.py", line 96,'
         f" in compute_slot_mappings\n"
         f'  File "/usr/lib/python3/site-packages/vllm/engine.py", line 1\n'
-        f"vllm_ascend/patch/foo.py:123: error\n")
+        '  File "vllm_ascend\\phase.py", line 7\n'
+        "vllm_ascend\\worker\\win.py:7: error\n"
+        "vllm_ascend/patch/foo.py:123: error\n")
     smoke = _log_suite(tmp_path, log_text)
     assert f._smoke_failure_files(smoke) == [
-        "vllm_ascend/patch/foo.py", "vllm_ascend/worker/block_table.py"]
+        "vllm_ascend/patch/foo.py", "vllm_ascend/phase.py",
+        "vllm_ascend/worker/block_table.py", "vllm_ascend/worker/win.py"]
 
 
 def test_smoke_failure_files_ignores_passed_suites(monkeypatch, tmp_path):

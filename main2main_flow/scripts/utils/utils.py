@@ -31,8 +31,8 @@ UpgradePartial = "UpgradePartial"
 HasCommit = "HasCommit"
 HasNoCommit = "HasNoCommit"
 
-import os as _os
-_ws_env = _os.environ.get("MAIN2MAIN_WORKSPACE", "")
+
+_ws_env = os.environ.get("MAIN2MAIN_WORKSPACE", "")
 WORKSPACE_DIR = Path(_ws_env) if _ws_env else (Path(__file__).parent.parent.parent / "workspace")
 # Standalone reports live outside source checkouts; kickoff owns workspace copies.
 INTERFACE_RUN_DIR = "interface_scan"
@@ -52,6 +52,13 @@ INTERFACE_REPORT_FILES = (
 )
 DETECT_FILE = "detect.json"
 RELEASE_INVENTORY_FILE = "release_inventory.json"
+RELEASE_DECISIONS_FILE = "release_decisions.json"
+RELEASE_AFTER_FILE = "release_after.json"
+RELEASE_VALIDATION_FILE = "release_validation.json"
+RELEASE_PR_BODY_FILE = "release_pr_body.md"
+RELEASE_BASELINE_LOG = "release_baseline.log"
+UT_LANE_SUFFIX = ".lane.json"
+UT_ARGUMENTS_SUFFIX = ".targets.txt"
 STEPS_FILE = "steps.json"
 STEPS_DIR = "steps"
 VLLM_GIT_PATCH_FILE = "upstream.patch"

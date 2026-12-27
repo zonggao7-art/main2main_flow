@@ -14,6 +14,7 @@ from main2main_flow.scripts.utils.utils import run_git
 @pytest.fixture()
 def repos(tmp_path, monkeypatch):
     monkeypatch.delenv("VLLM_TARGET_COMMIT", raising=False)
+    monkeypatch.setenv("SKIP_AI_ANALYSIS", "true")
     src, plugin = tmp_path / "src", tmp_path / "plugin"
     src.mkdir()
     meta = plugin / ".github"
@@ -120,7 +121,43 @@ def commit_plugin(plugin):
     return run_git(plugin, "rev-parse", "HEAD").strip()
 
 
-def read_preview():
+@pytest.mark.parametrize("case", ["copy", "missing", "mismatch", "occupied", "unignored"])
+def test_release_build_copy(tmp_path, case):
+    source, target = tmp_path / "source", tmp_path / "tree"
+    package = source / "vllm_ascend"
+    (package / "device").mkdir(parents=True)
+    (package / "device/device_config.py").touch()
+    (source / ".gitignore").write_text("_build_info.py\n*.so\nlib/\nvendors/\n.env\n")
+    head = commit_plugin(source)
+    run_git(source, "worktree", "add", "--detach", str(target), head)
+    for name in ("_build_info.py", "vllm_ascend_C.so", "lib/runtime.so.1",
+                 "_cann_ops_custom/vendors/custom_transformer/config.json", ".env", "extra.py"):
+        path = package / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("original")
+    copy = flow.Main2MainFlow._copy_release_build
+    dest = target / "vllm_ascend"
+    if case == "copy":
+        assert copy(source, target, head) == 4
+        assert not run_git(target, "status", "--porcelain")
+        assert not (dest / ".env").exists() and not (dest / "extra.py").exists()
+        (dest / "_build_info.py").write_text("CPU")
+        assert (package / "_build_info.py").read_text() == "original"
+        return
+    if case == "missing":
+        (package / "_build_info.py").unlink()
+    elif case == "mismatch":
+        head = "0" * 40
+    elif case == "occupied":
+        (dest / "_build_info.py").write_text("existing")
+    else:
+        (target / ".gitignore").write_text("")
+    with pytest.raises(ValueError, match={"missing": "Missing ignored", "mismatch": "commit changed",
+                                         "occupied": "Unsafe", "unignored": "outside the release patch"}[case]):
+        copy(source, target, head)
+
+
+def read_inventory():
     step = flow.WORKSPACE_DIR / "steps/step-1"
     return json.loads((step / flow.RELEASE_INVENTORY_FILE).read_text(encoding="utf8"))
 
@@ -134,14 +171,14 @@ def test_source_retry(repos, monkeypatch):
         m.setattr(flow, "detect_release", lambda *args: dict(detect_release(*args), release_commit=base))
         with pytest.raises(ValueError, match="changed after detection"):
             f.run()
-    record = read_preview()
+    record = read_inventory()
     assert record["status"] == "failed"
     assert not any(Path(x["path"]).exists() for x in record["sources"].values())
     assert run_git(src, "worktree", "list", "--porcelain").count("worktree ") == 1
-    with pytest.raises(RuntimeError, match="marker preview only"):
+    with pytest.raises(RuntimeError, match="cannot skip AI"):
         f.run()
-    record = read_preview()
-    assert record["status"] == "preview_only"
+    record = read_inventory()
+    assert record["status"] == "prepared"
     assert run_git(src, "rev-parse", "--is-shallow-repository").strip() == "false"
     assert run_git(src, "rev-list", "HEAD") == history
     assert record["occurrences"] == record["files"] == 1 and record["other_occurrences"] == 0
@@ -162,22 +199,22 @@ def test_automatic_build_defaults(repos, monkeypatch):
     (plugin / "sample.py").write_text('if vllm_version_is("1.2.0"): pass')
     commit_plugin(plugin)
     monkeypatch.setattr(f, "process_steps", flow.Main2MainFlow.process_steps.__get__(f))
-    with pytest.raises(RuntimeError, match="marker preview only"):
+    with pytest.raises(RuntimeError, match="cannot skip AI"):
         f.run()
-    result = read_preview()
+    result = read_inventory()
     changed = {commit_ref.RELEASE_MARKER, "Dockerfile.variant", "Dockerfile"}
     assert set(result["update"]["files_updated"]) == changed
     assert {h["decision"] for h in result["hits"]} == {
         "update_marker", "update_build_default", "review_only", "compare_sources"}
-    diff = Path(f.state.cur_patch_path).read_text()
-    assert diff.count("+ARG VLLM_TAG=v1.3.0") == 2 and "+v1.3.0" in diff
+    assert result["update"]["replacement_count"] == 3
+    assert not f.state.cur_patch_path
     report = (flow.WORKSPACE_DIR / run_summary.RUN_RESULT_FILE).read_text(encoding="utf8")
     assert all(f'"{name}"' in report for name in changed)
     assert not run_git(plugin, "status", "--porcelain")
     (meta / "vllm-main-verified.commit").write_text("d" * 40)
     with pytest.raises(ValueError, match="Tracked plugin changes"):
         f.run()
-    assert read_preview()["dirty"]
+    assert read_inventory()["dirty"]
 
 
 def test_commit_update_still_replaces_all(tmp_path):
@@ -284,9 +321,9 @@ def test_shared_post_step_routing(repos, monkeypatch):
     f.run()
     f.process_steps.assert_called_once()
     f._final_quality_gate.assert_called_once()
-    f.generate_final_post.assert_called_once()
-    f.push_to_github.assert_called_once()
-    f._monitor_pr_ci.assert_called_once_with("mock-review")
+    f.generate_final_post.assert_not_called()
+    f.push_to_github.assert_not_called()
+    f._monitor_pr_ci.assert_not_called()
 
 
 def test_missing_remote_and_legacy_pin(repos, monkeypatch):
@@ -308,13 +345,13 @@ def test_missing_remote_and_legacy_pin(repos, monkeypatch):
         m.setattr(flow.subprocess, "run", fail_fetch)
         with pytest.raises(RuntimeError, match="Cannot prepare"):
             f.run()
-    assert read_preview()["status"] == "failed"
+    assert read_inventory()["status"] == "failed"
     for p in flow.WORKSPACE_DIR.rglob("*"):
         if p.is_file():
             assert b"private-token" not in p.read_bytes()
-    with pytest.raises(RuntimeError, match="marker preview only"):
+    with pytest.raises(RuntimeError, match="cannot skip AI"):
         f.run()
-    assert read_preview()["sources"]["main"]["commit"] == base
+    assert read_inventory()["sources"]["main"]["commit"] == base
     assert conf.read_text() == f'"main_vllm_commit": "{base}"'
 
 
@@ -356,3 +393,251 @@ def test_release_scope(tmp_path, old, new):
     assert all((tmp_path / name).read_bytes() == default.encode() for name in excluded)
     assert [h["line"] for h in inventory["hits"] if h["decision"] == "update_build_default"] == [
         1, len(untouched) + 2]
+
+@pytest.fixture()
+def release_loop(repos, monkeypatch):
+    f, src, meta, base = repos
+    monkeypatch.delenv("SKIP_AI_ANALYSIS")
+    monkeypatch.setattr(f, "process_steps", flow.Main2MainFlow.process_steps.__get__(f))
+    monkeypatch.setattr(f, "_run_e2e_test", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(flow, "run_check", Mock(return_value={"all_passed": True, "checks": []}))
+    (meta.parent / "README.md").write_text("1.2.0")
+    (meta.parent / "bridge.py").write_text(
+        'def call(f, x):\n    if vllm_version_is("1.2.0"):\n        return f(x)\n'
+        '    else:\n        return f(x, scale=1)\n')
+    commit_plugin(meta.parent)
+    return f, meta.parent, flow.WORKSPACE_DIR / "steps/step-1"
+
+
+def test_release_rework(release_loop, monkeypatch):
+    f, plugin, step = release_loop
+    roles = []
+    monkeypatch.setenv("MAIN2MAIN_SKIP_IMPORT_PROBE", "1")
+
+    def adapt(inputs, session_id):
+        roles.append(inputs["role"])
+        for key in ("vllm_path", "old_vllm_path", "release_vllm_path", "ascend_path"):
+            assert Path(inputs[key]).is_dir()
+        fixed = len(roles) > 1
+        if fixed:
+            assert "missing scale" in Path(json.loads(inputs["error_logs"])[0]).read_text()
+            (Path(inputs["ascend_path"]) / "bridge.py").write_text("def call(f, x):\n    return f(x, scale=1)\n")
+        decisions = [{"id": 2, "action": "keep", "evidence": "README requires confirmation"},
+                     {"id": 3, "action": "remove" if fixed else "retarget", "evidence": "compare f(x, scale)"}]
+        if not fixed:
+            path = Path(inputs["ascend_path"]) / "bridge.py"
+            path.write_text(path.read_text().replace("1.2.0", "1.3.0"))
+        Path(inputs["release_decisions"]).write_text(json.dumps(decisions))
+        return flow.AdaptResult(session_id="adapt")
+
+    def review(prompt, **kwargs):
+        assert "release_after.json" in prompt and "review_diff.patch" in prompt
+        issues = [{"issue": "missing scale"}] if len(roles) == 1 else []
+        (step / "review.json").write_text(json.dumps(
+            dict(issues=issues, evidence="f(x, scale)", verdict="fail" if issues else "pass")))
+        return "done", "review"
+
+    monkeypatch.setattr(flow, "run_opencode_adapter", adapt)
+    monkeypatch.setattr(flow, "run_opencode_review", review)
+    monkeypatch.setattr(f, "_final_quality_gate", Mock(side_effect=RuntimeError("dual-version tests pending")))
+    with pytest.raises(RuntimeError, match="dual-version tests pending"):
+        f.run()
+    assert roles == ["adapter", "adapter-fix"]
+    report = (flow.WORKSPACE_DIR / run_summary.RUN_RESULT_FILE).read_text(encoding="utf8")
+    assert "review passed, release tests pending" in report and "bridge.py" in report
+    assert "skipped checks: import probe" in report
+    assert "pre_ci exhausted" not in report and "fix changed nothing" not in report
+    assert "scale=1" in Path(f.state.cur_patch_path).read_text()
+    assert not run_git(plugin, "status", "--porcelain")
+    assert f.state.vllm_ascend_path == str(plugin)
+    assert not any(Path(s["path"]).exists() for s in read_inventory()["sources"].values())
+    assert f.generate_final_post.call_args.kwargs["release_error"]
+    f.push_to_github.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["pin", "readme", "logic", "fatal", "missing", "reject", "proposal", "review_edit"])
+def test_release_blocks(release_loop, monkeypatch, failure):
+    f, plugin, step = release_loop
+    calls = []
+
+    def adapt(inputs, session_id):
+        calls.append(inputs["role"])
+        root = Path(inputs["ascend_path"])
+        path = root / "bridge.py"
+        if failure == "pin":
+            (root / ".github/vllm-main-verified.commit").write_text("a" * 40)
+        if failure == "readme":
+            (root / "README.md").write_text("1.3.0")
+        if failure == "logic":
+            path.write_text(path.read_text().replace("1.2.0", "1.3.0").replace("scale=1", "scale=2"))
+        if failure != "missing":
+            rows = [{"id": 2, "action": "propose" if failure == "proposal" else "keep",
+                     "plan": "change README", "evidence": "README line 1"},
+                    {"id": 3, "action": "retarget" if failure == "logic" else "keep",
+                     "evidence": "bridge.py line 2"}]
+            Path(inputs["release_decisions"]).write_text(json.dumps(rows))
+        return flow.AdaptResult(fatal_reason="rejected" if failure == "fatal" else "")
+
+    def review(prompt, **kwargs):
+        assert failure in ("reject", "proposal", "review_edit")
+        if failure == "review_edit":
+            (step / "release_decisions.json").write_text("[]")
+        (step / "review.json").write_text(json.dumps(
+            dict(issues=[], verdict="fail" if failure == "reject" else "pass", evidence="checked")))
+        return "done", "qa"
+
+    monkeypatch.setattr(flow, "run_opencode_adapter", adapt)
+    monkeypatch.setattr(flow, "run_opencode_review", review)
+    with pytest.raises(RuntimeError, match="approval|pin changed|adaptation or review failed|changed its inputs"):
+        f.run()
+    assert len(calls) == (5 if failure in ("missing", "reject") else 1)
+    assert not run_git(plugin, "status", "--porcelain")
+    assert not (step / "plugin").exists()
+    assert f.generate_final_post.call_args.kwargs["release_error"]
+    f.push_to_github.assert_not_called()
+
+@pytest.mark.parametrize("case", ["repair", "wrong_version", "inherited", "unauthorized", "all_green", "missing_smoke"])
+def test_release_gate(tmp_path, monkeypatch, case):
+    """Real git, pytest subprocesses and gate loop. Stand-ins for AI, lint and NPU."""
+    import sys
+    from main2main_flow.scripts.utils import final_quality_gate as gate, ut_check
+
+    src, plugin = tmp_path / "src", tmp_path / "client"
+    workspace = tmp_path / "work"
+    for root in (src / "vllm", plugin / "vllm_ascend", plugin / "tests/ut", plugin / ".github"):
+        root.mkdir(parents=True)
+    for tag in ("1.2.0", "1.3.0", "dev"):
+        version = "9.9.9" if tag == "1.3.0" and case == "wrong_version" else tag
+        args = "x" if tag == "1.2.0" else "x, factor"
+        (src / "vllm/__init__.py").write_text(f'__version__ = "{version}"\ndef process({args}): return x\n')
+        base = commit_plugin(src)
+        if tag != "dev":
+            run_git(src, "tag", "v" + tag)
+    run_git(src, "remote", "add", "origin", str(src))
+    (plugin / ".github/vllm-main-verified.commit").write_text(base)
+    (plugin / ".github/vllm-release-tag.commit").write_text("v1.2.0")
+    prefix = """from vllm import process, __version__
+
+def vllm_version_is(tag):
+    return __version__ == tag
+
+def invoke():
+"""
+    body = """    if vllm_version_is("1.2.0"):
+        return process(8)
+    else:
+        return process(8, factor=2)
+"""
+    (plugin / "vllm_ascend/__init__.py").write_text(prefix + body)
+    (plugin / "vllm_ascend/utils.py").write_text("from . import vllm_version_is")
+    (plugin / "tests/test_extra.py").write_text("def test_extra(): pass")
+    test = "from vllm_ascend import invoke\ndef test_call(): assert invoke() == 8\ndef test_ok(): pass\n"
+    if case == "inherited":
+        test = test.replace("== 8", "== 9")
+    (plugin / "tests/ut/test_use.py").write_text(test)
+    commit_plugin(plugin)
+    monkeypatch.setattr(flow, "WORKSPACE_DIR", workspace)
+    monkeypatch.setattr(run_summary, "WORKSPACE_DIR", workspace)
+    monkeypatch.setattr(flow, "reset_base_snapshots", Mock())
+    monkeypatch.delenv("SKIP_AI_ANALYSIS", raising=False)
+    monkeypatch.setenv("MAIN2MAIN_STYLE_GATE", "0")
+    monkeypatch.setenv("MAIN2MAIN_GATE_CONFIRM_FULL", "0")
+    monkeypatch.setenv("MAIN2MAIN_UT_SHARDS", "1")
+    monkeypatch.setenv("VLLM_VERSION", "stale")
+    monkeypatch.delenv("SKIP_E2E_TEST", raising=False)
+    f = flow.Main2MainFlow(vllm_path=str(src), vllm_ascend_path=str(plugin))
+    monkeypatch.setenv("PUSH_TO_GITHUB", "false")
+    for name in ("_retain_gate_failure", "_run_baseline_rebase"):
+        monkeypatch.setattr(f, name, Mock(side_effect=AssertionError))
+    monkeypatch.setattr(flow, "run_check", Mock(return_value={"all_passed": True, "checks": []}))
+    monkeypatch.setattr(gate, "_warm_mypy_venv", Mock())
+    for name in ("_check_format", "_check_mypy", "_check_vllm_imports", "gate_security_shapes"):
+        monkeypatch.setattr(gate, name, Mock(return_value={"violations": []}))
+    monkeypatch.setattr(ut_check, "_ensure_ut_venv", lambda spec: (Path(sys.executable).parent.parent, sys.executable))
+    hardware = case in ("all_green", "missing_smoke")
+    monkeypatch.setattr(flow, "detect_free_npu_chips", lambda: ([0], 1) if hardware else ([], 0))
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_TEST_CASES", "tests/test_extra.py")
+    monkeypatch.setenv("MAIN2MAIN_RELEASE_TEST_CASES", "tests/test_extra.py")
+    monkeypatch.setattr(flow, "_resolve_test_cases", lambda: ["tests/ut/test_use.py"])
+    calls = []
+
+    def mock_devices(**kwargs):
+        calls.append(kwargs["test_cases"])
+        return dict(can_commit=True, ci_result="passed", suite_results={
+            name: {"ci_result": "passed"} for name in kwargs["test_cases"]
+            if not (case == "missing_smoke" and len(calls) == 2)})
+
+    monkeypatch.setattr(flow, "run_tests", mock_devices)
+    roles = []
+
+    def adapt(inputs, session_id):
+        roles.append(inputs["role"])
+        root = Path(inputs["ascend_path"])
+        repair = len(roles) > 1
+        if repair:
+            assert "test_call" in Path(json.loads(inputs["error_logs"])[0]).read_text()
+            if case == "unauthorized":
+                (root / "tests/ut/test_use.py").write_text("def test_call(): pass")
+        remove = repair or case == "inherited" or hardware
+        (root / "vllm_ascend/__init__.py").write_text(prefix + (
+            "    return process(8, factor=2)\n" if remove else body.replace("1.2.0", "1.3.0")))
+        Path(inputs["release_decisions"]).write_text(json.dumps([
+            dict(id=2, action="remove" if remove else "retarget", evidence="process(x, factor)")]))
+        return flow.AdaptResult()
+
+    def review(prompt, **kwargs):
+        (kwargs["log_path"].parent / "review.json").write_text(json.dumps(
+            dict(verdict="pass", issues=[], evidence="inspected both calls")))
+        return "done", "review"
+
+    monkeypatch.setattr(flow, "run_opencode_adapter", adapt)
+    monkeypatch.setattr(flow, "run_opencode_review", review)
+    if case == "all_green":
+        f.run()
+        assert set(calls[0]) == {"tests/ut/test_use.py", "tests/test_extra.py"}
+        assert calls[1:] == [["tests/test_extra.py"]]
+        status = json.loads((workspace / flow.FINAL_STATUS_FILE).read_text())
+        assert status["status"] == "validated" and status["remote_ci"] == "not verified"
+        assert status["old_commit"] == status["new_commit"] == status["reached_commit"] == base
+    else:
+        with pytest.raises(RuntimeError, match="not validated|Manual approval"):
+            f.run()
+        if case == "missing_smoke":
+            assert len(calls) == 2
+        else:
+            assert not calls
+    result = json.loads((workspace / flow.RELEASE_VALIDATION_FILE).read_text("utf8"))
+    rounds = result["rounds"]
+    if hardware:
+        assert result["main_probe"]["version"] == "dev"
+        assert result["release_probe"]["version"] == "1.3.0"
+    if case == "repair":
+        assert roles == ["adapter", "adapter-fix"]
+        assert [r["reduced"] for r in rounds] == [False, True, False]
+        assert [r["all_passed"] for r in rounds] == [False, True, True]
+        assert rounds[1]["scope"]["ut_nodes"] == ["tests/ut/test_use.py::test_call"]
+        assert result["hardware"] == "no free NPU" and result["status"] == "blocked"
+    elif case == "inherited":
+        assert rounds[0]["classification"] == "pre-existing" and roles == ["adapter"]
+    elif case == "wrong_version":
+        assert rounds[0]["classification"] == "environment or tool" and roles == ["adapter"]
+    elif case == "unauthorized":
+        assert len(roles) == 2 and result["status"] == "incomplete"
+    assert not run_git(plugin, "status", "--porcelain")
+    assert not (workspace / "steps/step-1/plugin").exists()
+    preview = (workspace / flow.FINAL_SUMMARY_FILE).read_text("utf8")
+    assert base in preview and "v1.2.0 → v1.3.0" in preview
+    patch = workspace / flow.FINAL_TARGET_PATCH_FILE
+    if case == "all_green":
+        assert "Before: 2 hits" in preview and "After: 0 hits" in preview
+        assert "remove process(x, factor)" in preview and "release 1.3.0: passed=2" in preview
+        run_git(plugin, "apply", str(patch))
+        assert (plugin / ".github/vllm-main-verified.commit").read_text() == base
+        assert (plugin / ".github/vllm-release-tag.commit").read_text() == "v1.3.0"
+        commit_plugin(plugin)
+        workspace.rename(tmp_path / "completed")
+        f.run()
+        assert json.loads((workspace / flow.FINAL_STATUS_FILE).read_text())["status"] == "no_change"
+        assert not patch.exists() and roles == ["adapter"] and not run_git(plugin, "status", "--porcelain")
+    else:
+        assert "BLOCKED" in preview and not patch.exists()
