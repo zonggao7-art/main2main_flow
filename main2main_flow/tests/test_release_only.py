@@ -157,6 +157,74 @@ def test_release_build_copy(tmp_path, case):
         copy(source, target, head)
 
 
+@pytest.mark.parametrize("case", ["vendor", "chain", "outside", "excluded", "broken", "cycle",
+                                  "directory", "destination", "metadata"])
+def test_release_build_links(tmp_path, monkeypatch, case):
+    source, target = tmp_path / "source", tmp_path / "tree"
+    source.mkdir()
+    (source / ".gitignore").write_text("_build_info.py\nvendors/\n.env\n")
+    head = commit_plugin(source)
+    run_git(source, "worktree", "add", "--detach", str(target), head)
+    package = source / "vllm_ascend"
+    vendor = package / "_cann_ops_custom/vendors/custom_transformer/op_impl/ai_core/tbe/op_tiling"
+    library = vendor / "lib/linux/aarch64/libcust_opmaster_rt2.0.so"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"library")
+    alias = vendor / "liboptiling.so"
+    output = target / alias.relative_to(source)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"private")
+    (package / ".env").write_bytes(b"private")
+    links = {alias: library.relative_to(vendor)}
+    if case == "chain":
+        links[vendor / "other.so"] = Path(alias.name)
+    elif case == "outside":
+        links[alias] = outside
+    elif case == "excluded":
+        links[alias] = package / ".env"
+    elif case == "broken":
+        links[alias] = Path("missing.so")
+    elif case == "cycle":
+        links[alias] = Path("other.so")
+        links[vendor / "other.so"] = Path(alias.name)
+    elif case == "directory":
+        links[alias] = Path("lib")
+    elif case == "destination":
+        output.parent.mkdir(parents=True)
+        links[output] = outside
+    elif case == "metadata":
+        links[package / "_build_info.py"] = library
+
+    # Windows without Developer Mode denies symlink creation. Keep the real
+    # Git indexes and file copies, emulating only the two link operations.
+    for path, link in links.items():
+        try:
+            path.symlink_to(link, target_is_directory=case == "directory")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            path.touch()
+    if not alias.is_symlink():
+        is_link, read_link = Path.is_symlink, Path.readlink
+        monkeypatch.setattr(Path, "is_symlink", lambda p: p in links or is_link(p))
+        monkeypatch.setattr(Path, "readlink", lambda p: links[p] if p in links else read_link(p))
+
+    copy = flow.Main2MainFlow._copy_release_build
+    if case in ("vendor", "chain"):
+        assert copy(source, target, head) == len(links) + 1
+        for path in links:
+            result = target / path.relative_to(source)
+            assert result.read_bytes() == b"library" and not result.is_symlink()
+        output.write_bytes(b"changed")
+        assert library.read_bytes() == b"library"
+        assert not run_git(target, "status", "--porcelain")
+    else:
+        with pytest.raises(ValueError, match="Unsafe plugin build output"):
+            copy(source, target, head)
+        assert not (target / library.relative_to(source)).exists()
+    assert outside.read_bytes() == b"private"
+
+
 def read_inventory():
     step = flow.WORKSPACE_DIR / "steps/step-1"
     return json.loads((step / flow.RELEASE_INVENTORY_FILE).read_text(encoding="utf8"))

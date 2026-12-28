@@ -2548,11 +2548,27 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         if ((target / "vllm_ascend/device/device_config.py").is_file()
                 and "vllm_ascend/_build_info.py" not in files):
             raise ValueError("Missing ignored vllm_ascend/_build_info.py; build the plugin before Tag validation")
+        # CANN installs liboptiling.so as a link to its architecture-specific
+        # library. Materialize the file, never a link back into the checkout.
+        allowed = {source / name for name in files}
+        metadata = source / "vllm_ascend/_build_info.py"
+        copies = []
         for name in files:
             src, dst = source / name, target / name
-            if (src.resolve() != src.absolute() or dst.resolve() != dst.absolute()
-                    or not src.is_file() or dst.exists()):
-                raise ValueError(f"Unsafe plugin build output: {name}")
+            unsafe = f"Unsafe plugin build output: {name}"
+            seen = set()
+            while src.is_symlink():
+                if src in seen or src == metadata:
+                    raise ValueError(unsafe)
+                seen.add(src)
+                src = Path(os.path.abspath(src.parent / src.readlink()))
+                if src not in allowed or src == metadata:
+                    raise ValueError(unsafe)
+            if (not src.is_file() or src.resolve() != src.absolute()
+                    or dst.is_symlink() or dst.exists() or dst.resolve() != dst.absolute()):
+                raise ValueError(unsafe)
+            copies.append((src, dst))
+        for src, dst in copies:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
         if files and run_git(target, "status", "--porcelain", "--untracked-files=all"):
