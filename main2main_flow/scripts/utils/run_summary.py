@@ -540,9 +540,14 @@ def render_release_preview(review, validation, error):
     ]
     for key, hit in enumerate(record["hits"], 1):
         row = decisions.get(key, {})
-        marker = hit["decision"].startswith("update_")
-        action = row.get("action", hit["decision"] if marker else "unverified")
-        reason = row.get("evidence", "approved release marker policy" if marker else "")
+        auto_decision = hit["decision"] in ("update_marker", "update_build_default", "auto_keep")
+        action = row.get("action", hit["decision"] if auto_decision else "unverified")
+        default_reason = (
+            "approved release marker policy" if hit["decision"].startswith("update_")
+            else "static documentation or historical record" if hit["decision"] == "auto_keep"
+            else ""
+        )
+        reason = row.get("evidence", default_reason)
         lines.append(f"- {key} {hit['path']}:{hit['line']}:{hit['byte_column']} "
                      f"{action} {reason} {row.get('plan', '')}".rstrip())
     return "\n".join(lines) + "\n"

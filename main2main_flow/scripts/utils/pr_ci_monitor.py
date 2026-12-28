@@ -495,7 +495,11 @@ def _await_terminal(repo: str, head: str, *, deadline: float,
                              "check-run(s) ignored (older attempt of the "
                              "same check)")
                 if require_success:
-                    return "terminal", [c for c in current if c.get("conclusion") != "success"]
+                    return "terminal", [
+                        c for c in current
+                        if c.get("conclusion") != "success"
+                        and c.get("conclusion") not in _IGNORED_CONCLUSIONS
+                    ]
                 failing = [c for c in current
                            if c.get("status") == "completed"
                            and c.get("conclusion") not in _IGNORED_CONCLUSIONS

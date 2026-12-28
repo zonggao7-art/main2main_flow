@@ -99,6 +99,13 @@ def _replace_in_tracked_files(
             raise ValueError("Release marker changed after detection")
         replacements = 0
         lines = data.split(b"\n")
+        parts = Path(name).parts
+        static_doc = (
+            bool(set(parts) & {"docs", "release_notes", "examples"})
+            or name.startswith(".github/")
+            or path.name.startswith(("README", "CHANGELOG"))
+            or path.suffix.lower() in (".md", ".rst", ".txt")
+        )
         for number, line in enumerate(lines, 1):
             if old_bytes not in line:
                 continue
@@ -107,6 +114,8 @@ def _replace_in_tracked_files(
                 lines[number - 1] = line.replace(old_tag, new_bytes, 1)
                 replacements += 1
                 decision = "update_marker" if marker else "update_build_default"
+            elif static_doc:
+                decision = "auto_keep"
             elif build_file or name.startswith("tests/") or not name.endswith(".py"):
                 decision = "review_only"
             else:

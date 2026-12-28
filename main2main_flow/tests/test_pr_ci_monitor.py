@@ -355,7 +355,7 @@ def test_release_ci_records_failure_without_repair(monkeypatch, tmp_path):
     result = _watch(tmp_path, observe_only=True)
     assert result["status"] == "needs-review" and not result["actions"]
     saved = tmp_path / mon.PR_CI_WATCH_DIR / "round-0" / "checks.json"
-    assert {c["conclusion"] for c in json.loads(saved.read_text())} == {"failure", "skipped"}
+    assert {c["conclusion"] for c in json.loads(saved.read_text())} == {"failure"}
     assert not h.adapter_payloads and not h.pushes and not h.baselines
 
 

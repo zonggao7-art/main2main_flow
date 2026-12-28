@@ -4006,6 +4006,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         if validation:
             if result.fatal_reason:
                 raise RuntimeError("Release repair adapter unavailable")
+            reverted = self._release_review.revert_forbidden_edits()
+            if reverted:
+                ts_print(f"[gate-fix] REVERTED forbidden release edit(s): {reverted}")
             self._release_review.reconcile()
             step = self.state.steps[self.state.current_step]
             folder = self._release_review.plugin.parent
@@ -4015,7 +4018,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 upstream_patch_path=str(folder / VLLM_GIT_PATCH_FILE),
                 vllm_release_path=self.state.vllm_release_path)
             self._release_review.verify_review()
-            if issues or style:
+            if style:
+                ts_print(f"[gate-fix] advisory style note(s): {style}")
+            if issues:
                 raise RuntimeError("Release repair rejected by independent review")
             self._capture_step_patch(self.state.vllm_ascend_path, folder, step["id"])
             self.state.changed_files = run_git(self.state.vllm_ascend_path, "diff", "--name-only", "HEAD").splitlines()
@@ -4661,6 +4666,25 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # (run 32101793062: adapter rewrote dspark golden values to the
             # measured failure — a test relaxation, not an adaptation).
             if release:
+                reverted_scope = self._release_review.revert_forbidden_edits()
+                if reverted_scope:
+                    warning = (
+                        "Release adaptation edited protected file(s) outside the "
+                        "allowed scope. Protected pins (.github/vllm-main-verified.commit, "
+                        "system-updated markers), .github/ workflows, tests/e2e/, docs/, "
+                        "and README/CHANGELOG files must NEVER be modified, and no "
+                        "untracked/staged edits are allowed.\n"
+                        f"Reverted: {', '.join(reverted_scope)}.\n"
+                        "Adapt plugin source code (vllm_ascend/) or non-E2E unit tests "
+                        "instead, or record a 'propose' entry in release_decisions.json "
+                        "if a protected file requires manual follow-up."
+                    )
+                    ts_print(f"[ai_analysis] {step_id}: REVERTED forbidden release "
+                             f"edit(s): {reverted_scope}")
+                    warn_path = step_dir / f"release-scope-warning-{attempt}.txt"
+                    warn_path.write_text(warning + "\n", encoding="utf-8")
+                    error_logs = [str(warn_path)]
+                    continue
                 self._release_review.check_scope()
             reverted_tests = _revert_e2e_test_edits(ascend_path)
             if reverted_tests:

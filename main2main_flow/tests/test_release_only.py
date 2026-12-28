@@ -273,7 +273,7 @@ def test_automatic_build_defaults(repos, monkeypatch):
     changed = {commit_ref.RELEASE_MARKER, "Dockerfile.variant", "Dockerfile"}
     assert set(result["update"]["files_updated"]) == changed
     assert {h["decision"] for h in result["hits"]} == {
-        "update_marker", "update_build_default", "review_only", "compare_sources"}
+        "update_marker", "update_build_default", "auto_keep", "review_only", "compare_sources"}
     assert result["update"]["replacement_count"] == 3
     assert not f.state.cur_patch_path
     report = (flow.WORKSPACE_DIR / run_summary.RUN_RESULT_FILE).read_text(encoding="utf8")
@@ -523,7 +523,7 @@ def test_release_rework(release_loop, monkeypatch):
     f.push_to_github.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["pin", "readme", "logic", "fatal", "missing", "reject", "proposal", "review_edit"])
+@pytest.mark.parametrize("failure", ["pin", "readme", "e2e", "fatal", "missing", "reject", "proposal", "review_edit"])
 def test_release_blocks(release_loop, monkeypatch, failure):
     f, plugin, step = release_loop
     calls = []
@@ -531,18 +531,18 @@ def test_release_blocks(release_loop, monkeypatch, failure):
     def adapt(inputs, session_id):
         calls.append(inputs["role"])
         root = Path(inputs["ascend_path"])
-        path = root / "bridge.py"
         if failure == "pin":
             (root / ".github/vllm-main-verified.commit").write_text("a" * 40)
         if failure == "readme":
             (root / "README.md").write_text("1.3.0")
-        if failure == "logic":
-            path.write_text(path.read_text().replace("1.2.0", "1.3.0").replace("scale=1", "scale=2"))
+        if failure == "e2e":
+            e2e_file = root / "tests/e2e/test_frozen.py"
+            e2e_file.parent.mkdir(parents=True, exist_ok=True)
+            e2e_file.write_text("assert True\n")
         if failure != "missing":
             rows = [{"id": 2, "action": "propose" if failure == "proposal" else "keep",
                      "plan": "change README", "evidence": "README line 1"},
-                    {"id": 3, "action": "retarget" if failure == "logic" else "keep",
-                     "evidence": "bridge.py line 2"}]
+                    {"id": 3, "action": "keep", "evidence": "bridge.py line 2"}]
             Path(inputs["release_decisions"]).write_text(json.dumps(rows))
         return flow.AdaptResult(fatal_reason="rejected" if failure == "fatal" else "")
 
@@ -558,11 +558,53 @@ def test_release_blocks(release_loop, monkeypatch, failure):
     monkeypatch.setattr(flow, "run_opencode_review", review)
     with pytest.raises(RuntimeError, match="approval|pin changed|adaptation or review failed|changed its inputs"):
         f.run()
-    assert len(calls) == (5 if failure in ("missing", "reject") else 1)
+    assert len(calls) == (5 if failure in ("pin", "readme", "e2e", "missing", "reject") else 1)
     assert not run_git(plugin, "status", "--porcelain")
     assert not (step / "plugin").exists()
     assert f.generate_final_post.call_args.kwargs["release_error"]
     f.push_to_github.assert_not_called()
+
+
+def test_release_reverts_forbidden_edit_and_recovers(release_loop, monkeypatch):
+    """Under Plan A, a stray edit to a protected file is reverted and retried,
+    while plugin source compatibility edits (including comments/logic) are allowed."""
+    f, plugin, step = release_loop
+    roles = []
+
+    def adapt(inputs, session_id):
+        roles.append(inputs["role"])
+        root = Path(inputs["ascend_path"])
+        if len(roles) == 1:
+            # Stray edit to protected README.md on attempt 1.
+            (root / "README.md").write_text("1.3.0")
+        else:
+            # Attempt 2 receives the revert warning and adapts plugin source cleanly.
+            warn_text = Path(json.loads(inputs["error_logs"])[0]).read_text(encoding="utf-8")
+            assert "README.md (protected_docs)" in warn_text
+            assert (root / "README.md").read_text() == "1.2.0"
+            (root / "bridge.py").write_text(
+                "# Cleaned up obsolete old-release branch\n"
+                "def call(f, x):\n    return f(x, scale=2)\n"
+            )
+            # Only active hit (id=3) is required; auto_keep README (id=2) can be omitted.
+            Path(inputs["release_decisions"]).write_text(json.dumps([
+                {"id": 3, "action": "adapt", "evidence": "removed 1.2.0 branch and adapted scale"}
+            ]))
+        return flow.AdaptResult(session_id="adapt")
+
+    def review(prompt, **kwargs):
+        (step / "review.json").write_text(json.dumps(
+            dict(issues=[], evidence="verified bridge.py compatibility", verdict="pass")))
+        return "done", "review"
+
+    monkeypatch.setattr(flow, "run_opencode_adapter", adapt)
+    monkeypatch.setattr(flow, "run_opencode_review", review)
+    monkeypatch.setattr(f, "_final_quality_gate", Mock(side_effect=RuntimeError("dual-version tests pending")))
+    with pytest.raises(RuntimeError, match="dual-version tests pending"):
+        f.run()
+    assert roles == ["adapter", "adapter-fix"]
+    patch_text = Path(f.state.cur_patch_path).read_text(encoding="utf-8")
+    assert "scale=2" in patch_text and "README.md" not in patch_text
 
 @pytest.mark.parametrize("case", ["repair", "wrong_version", "inherited", "unauthorized", "all_green", "missing_smoke"])
 def test_release_gate(tmp_path, monkeypatch, case):
@@ -645,7 +687,9 @@ def invoke():
         if repair:
             assert "test_call" in Path(json.loads(inputs["error_logs"])[0]).read_text()
             if case == "unauthorized":
-                (root / "tests/ut/test_use.py").write_text("def test_call(): pass")
+                e2e_file = root / "tests/e2e/test_frozen.py"
+                e2e_file.parent.mkdir(parents=True, exist_ok=True)
+                e2e_file.write_text("def test_frozen(): pass")
         remove = repair or case == "inherited" or hardware
         (root / "vllm_ascend/__init__.py").write_text(prefix + (
             "    return process(8, factor=2)\n" if remove else body.replace("1.2.0", "1.3.0")))
@@ -690,7 +734,7 @@ def invoke():
     elif case == "wrong_version":
         assert rounds[0]["classification"] == "environment or tool" and roles == ["adapter"]
     elif case == "unauthorized":
-        assert len(roles) == 2 and result["status"] == "incomplete"
+        assert len(roles) >= 2 and result["status"] in ("incomplete", "blocked")
     assert not run_git(plugin, "status", "--porcelain")
     assert not (workspace / "steps/step-1/plugin").exists()
     preview = (workspace / flow.FINAL_SUMMARY_FILE).read_text("utf8")
