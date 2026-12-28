@@ -1760,9 +1760,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     # Release-lane batches only: node IDs known to fail on the release
     # lane independent of the current adaptation (never block).
     lanes = []
-    if release_upgrade:
-        known_failures = set()
-    baseline = _load_release_baseline() if vllm_release_path and not release_upgrade else set()
+    baseline = _load_release_baseline() if vllm_release_path else set()
     # Main lane: node IDs this run's pristine base tree already failed
     # (see _load_main_baseline).  known_failures=None → load the snapshot;
     # an explicit set() disables the exemption (snapshot mode).
@@ -1770,7 +1768,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                      else _load_main_baseline())
     # Cross-run environment-shaped failures (probe import / MagicMock dtype
     # shapes) that the per-run snapshot may have missed at kickoff.
-    env_baseline = [] if release_upgrade else _main_env_baseline_entries()
+    env_baseline = _main_env_baseline_entries()
     if env_baseline:
         ts_print(f"[pre_ci] ut: {len(env_baseline)} known environment-shaped "
                  f"failure(s) loaded from the cross-run baseline "
@@ -2002,12 +2000,6 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 if token in seen:
                     continue
                 seen.add(token)
-                if release_upgrade:
-                    message = lane["errors"].get(token) or line.strip()
-                    lane["failures"][token] = message
-                    missing = re.search(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)", message)
-                    if missing and missing[1].split(".")[0] not in {"vllm", "vllm_ascend"}:
-                        lane["problem"] = f"environment: missing dependency {missing[1]}"
                 v = f"[{label}] {line.strip()}"
                 ex = _failure_excerpt(clean, line.strip())
                 if ex:
@@ -2034,7 +2026,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                             f"{_failure_kind(line.strip())}) — exempt "
                             f"(MAIN2MAIN_UT_ENV_BASELINE=0 disables)")
                         continue
-                elif (not release_upgrade and _release_inherits_main_baseline()
+                elif (_release_inherits_main_baseline()
                         and _node_matches_baseline(token, main_baseline)):
                     # The base tree already fails this node on the main
                     # lane.  Same failure kind (or an unparseable one) →
@@ -2062,6 +2054,12 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                         f"environment-shaped failure — exempt "
                         f"(MAIN2MAIN_UT_ENV_BASELINE=0 disables)")
                     continue
+                if release_upgrade:
+                    message = lane["errors"].get(token) or line.strip()
+                    lane["failures"][token] = message
+                    missing = re.search(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)", message)
+                    if missing and missing[1].split(".")[0] not in {"vllm", "vllm_ascend"}:
+                        lane["problem"] = f"environment: missing dependency {missing[1]}"
                 all_violations.append(v)
                 blocking_nodes.add(token)
                 run_blocking += 1

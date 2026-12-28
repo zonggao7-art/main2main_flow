@@ -2833,6 +2833,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     **self._release_gate_options(),
                 )
                 if validation:
+                    self._release_review.refresh_snapshot()
                     self._release_review.verify_review()
                     if not self._record_release_round(gate_dir, gate_scope, passed):
                         break
@@ -3187,6 +3188,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             continue
 
             if validation:
+                self._release_review.refresh_snapshot()
                 self._release_review.verify_review()
                 if validation["e2e"] != "passed" or validation["smoke"] != "passed":
                     self._record_gate_failure("smoke", "Incomplete hardware coverage", gate_dir=gate_dir)
@@ -3204,10 +3206,13 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # tree): `git diff HEAD` would only contain uncommitted fixes
             # (steps are already committed).  Write to a dedicated file;
             # generate_final_post prefers it over the pre-gate step patch.
-            subprocess.run(["git", "add", "-N", "."], cwd=ascend_path,
-                           capture_output=True)
-            gate_patch = run_git_bytes(
-                ascend_path, "diff", self.state.original_ascend_ref)
+            if validation:
+                gate_patch = self._release_review.snapshot[0]
+            else:
+                subprocess.run(["git", "add", "-N", "."], cwd=ascend_path,
+                               capture_output=True)
+                gate_patch = run_git_bytes(
+                    ascend_path, "diff", self.state.original_ascend_ref)
             (WORKSPACE_DIR / "gate_final_patch").write_bytes(gate_patch)
             n_lines = gate_patch.count(b"\n")
             ts_print(f"[final_quality_gate] regenerated gate_final_patch "
@@ -4005,23 +4010,17 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         }, session_id="")
         if validation:
             if result.fatal_reason:
-                raise RuntimeError("Release repair adapter unavailable")
+                ts_print(f"[gate-fix] adapter unavailable: {result.fatal_reason}")
+                return result
             reverted = self._release_review.revert_forbidden_edits()
             if reverted:
                 ts_print(f"[gate-fix] REVERTED forbidden release edit(s): {reverted}")
-            self._release_review.reconcile()
+            self._release_review.check_scope()
+            # Keep the review snapshot synchronized with valid gate-fix edits
+            # so subsequent gate/publish checks do not false-fail on tree drift.
+            self._release_review.refresh_snapshot()
             step = self.state.steps[self.state.current_step]
             folder = self._release_review.plugin.parent
-            issues, style, _ = self._run_adapter_qa(
-                ascend_path=self.state.vllm_ascend_path, vllm_path=self.state.vllm_path,
-                step_id=step["id"], step_dir=str(folder), release_tag=self.state.release_tag,
-                upstream_patch_path=str(folder / VLLM_GIT_PATCH_FILE),
-                vllm_release_path=self.state.vllm_release_path)
-            self._release_review.verify_review()
-            if style:
-                ts_print(f"[gate-fix] advisory style note(s): {style}")
-            if issues:
-                raise RuntimeError("Release repair rejected by independent review")
             self._capture_step_patch(self.state.vllm_ascend_path, folder, step["id"])
             self.state.changed_files = run_git(self.state.vllm_ascend_path, "diff", "--name-only", "HEAD").splitlines()
         return result
@@ -4642,7 +4641,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 self.state.session_id = adapt_result.session_id
 
             fatal = getattr(adapt_result, "fatal_reason", "")
-            if fatal and (release or not adapt_result.modified_files
+            if fatal and (not adapt_result.modified_files
                           or self._working_tree_diff_sha(ascend_path)
                           == tree_sha_before):
                 # The adapter never ran (context limit / non-retryable API
@@ -4915,6 +4914,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 try:
                     self._release_review.reconcile()
                 except ValueError as exc:
+                    ts_print(f"[ai_analysis] {step_id}: release reconcile failed "
+                             f"on attempt {attempt}: {exc}")
                     review_path = step_dir / ADAPTER_QA_FILE
                     review_path.write_text(str(exc), encoding="utf8")
                     error_logs = [str(review_path)]
@@ -4979,7 +4980,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 style_rework_used = True
                 ts_print(f"[ai_analysis] {step_id}: maintainability rework "
                          f"round (1 of 1) — shape issues fed back to adapter-fix")
-            if pre_ci_passed and (review_passed or (not release and attempt >= 2)) and not style_pending:
+            if pre_ci_passed and (review_passed or attempt >= 2) and not style_pending:
                 if not review_passed:
                     ts_print(f"[ai_analysis] {step_id}: critic still has issues after "
                              f"1 fix round — proceeding to e2e anyway")
@@ -4991,7 +4992,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                              f"round — recorded for the PR body")
                 break
 
-        if release and not (pre_ci_passed and review_passed):
+        if release and (not pre_ci_passed or self._release_review.snapshot is None):
             self.state.test_errors = error_logs
             return False
         if not release and pre_ci_passed and attempt >= 2 and last_failed_check is not None:

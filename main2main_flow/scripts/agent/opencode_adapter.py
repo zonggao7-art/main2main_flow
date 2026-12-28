@@ -465,8 +465,6 @@ def run_opencode_adapter(inputs: dict[str, Any],
         if ascend_path:
             ci_guard.restore(ascend_path, ci_snap,
                              f"adapter session ({inputs.get('role', 'adapter')})")
-    if inputs.get("release_inventory") and (last_reason or rc or api_err):
-        fatal_reason = fatal_reason or f"release adapter stopped ({last_reason}, exit={rc})"
     result = _build_result(step_path, inputs.get("ascend_path", ""), "".join(all_lines))
     result.session_id = new_session_id
     result.fatal_reason = fatal_reason

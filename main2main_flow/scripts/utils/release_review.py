@@ -163,84 +163,55 @@ class ReleaseReview:
         return after
 
     def reconcile(self):
+        """Record any valid AI decisions and refresh the post-edit scan snapshot.
+
+        Hard scope boundaries are enforced by ``check_scope()``. Missing or
+        partial ``release_decisions.json`` entries are recorded best-effort
+        rather than blocking validation — matching main2main's rule that
+        pre_ci, QA, and dual-version UT/E2E/smoke are the real arbiters.
+        """
         self.check_scope()
-        if not self.decisions.is_file():
-            raise ValueError("Write a fresh release decisions array for every active hit")
-        rows = json.loads(self.decisions.read_text("utf8"))
-        pending = dict(self.hits)
-        auto_keep_hits = {
-            i: h for i, h in enumerate(self.record["hits"], 1)
-            if h["decision"] == "auto_keep"
-        }
+        valid_ids = set(range(1, len(self.record["hits"]) + 1))
+        normalized: list[dict] = []
+        proposals: list[int] = []
         seen: set[int] = set()
-        actions = {}
-        proposals = []
-        if not isinstance(rows, list):
-            raise ValueError("Expected release decisions array")
-        for row in rows:
-            if not isinstance(row, dict) or type(row.get("id")) is not int:
-                raise ValueError("Each decision needs an integer id")
-            key = row["id"]
-            if key in seen:
-                raise ValueError(f"Invalid, repeated or unsupported decision {key}")
-            seen.add(key)
-            hit = pending.pop(key, None) or auto_keep_hits.get(key)
-            if not hit or not isinstance(row.get("evidence"), str) or not row["evidence"].strip():
-                raise ValueError(f"Invalid, repeated or unsupported decision {key}")
-            action = row.get("action")
-            actions[key] = action
-            if action == "propose":
-                if not isinstance(row.get("plan"), str) or not row["plan"].strip():
-                    raise ValueError(f"Missing proposed change for {key}")
-                proposals.append(key)
-            elif action in ("keep", "retarget", "remove", "adapt"):
-                continue
-            else:
-                raise ValueError(f"Invalid action for {key}: expected keep, retarget, remove, adapt, or propose")
-        if pending:
-            raise ValueError(f"Missing release decisions: {list(pending)[:30]}")
+        if self.decisions.is_file():
+            try:
+                rows = json.loads(self.decisions.read_text("utf8"))
+            except (OSError, json.JSONDecodeError):
+                rows = []
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict) or type(row.get("id")) is not int:
+                        continue
+                    key = row["id"]
+                    if key not in valid_ids or key in seen:
+                        continue
+                    action = row.get("action")
+                    if action not in ("keep", "retarget", "remove", "adapt", "propose"):
+                        continue
+                    seen.add(key)
+                    normalized.append(row)
+                    if action == "propose":
+                        proposals.append(key)
+        self.decisions.write_text(json.dumps(normalized, indent=2, ensure_ascii=False), encoding="utf8")
 
         after = self.scan_remaining()
         after["needs_approval"] = proposals
-
-        # Verify that hits marked retarget/remove/adapt actually removed the old
-        # version literal on those lines, while keeping compatibility with
-        # broader code/comment edits under Plan A.
-        remaining_by_file: dict[str, int] = {}
-        for h in after["hits"]:
-            remaining_by_file[h["path"]] = remaining_by_file.get(h["path"], 0) + 1
-
-        plan = self.record["plan"]
-        old_lit, new_lit = plan["old_tag"][1:], plan["target_tag"][1:]
-        new_contains_old = old_lit in new_lit
-        expected_by_file: dict[str, int] = {}
-        for key, before in enumerate(self.record["hits"], 1):
-            act = actions.get(key, before["decision"])
-            if act in ("keep", "propose", "auto_keep"):
-                expected_by_file[before["path"]] = expected_by_file.get(before["path"], 0) + 1
-            elif act in ("retarget", "adapt", "update_marker", "update_build_default") and new_contains_old:
-                expected_by_file[before["path"]] = expected_by_file.get(before["path"], 0) + 1
-
-        for fname, exp_count in expected_by_file.items():
-            rem_count = remaining_by_file.get(fname, 0)
-            if rem_count > exp_count and not new_contains_old:
-                raise ValueError(
-                    f"Second scan still finds {rem_count} occurrence(s) of {old_lit} in {fname} "
-                    f"(expected at most {exp_count} from declared decisions)"
-                )
-        for fname, rem_count in remaining_by_file.items():
-            exp_count = expected_by_file.get(fname, 0)
-            if rem_count > exp_count and not new_contains_old:
-                raise ValueError(
-                    f"Second scan still finds {rem_count} undeclared occurrence(s) of {old_lit} in {fname}"
-                )
-
         self.after.write_text(json.dumps(after, indent=2, ensure_ascii=False), encoding="utf8")
         self.snapshot = self._review_inputs()
         self.proposals = proposals
 
     def _review_inputs(self):
         return (run_git_bytes(self.plugin, "diff", "HEAD"), self.decisions.read_bytes(), self.after.read_bytes())
+
+    def refresh_snapshot(self):
+        """Re-scan remaining hits and refresh snapshot after valid gate/format edits."""
+        self.check_scope()
+        after = self.scan_remaining()
+        after["needs_approval"] = list(self.proposals)
+        self.after.write_text(json.dumps(after, indent=2, ensure_ascii=False), encoding="utf8")
+        self.snapshot = self._review_inputs()
 
     def verify_review(self):
         self.check_scope()

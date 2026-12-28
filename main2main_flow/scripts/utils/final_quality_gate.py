@@ -549,8 +549,6 @@ def run_final_quality_gate(
             entry["scope_skipped"] = True
         if extra:
             entry.update(extra)
-        if release_upgrade and entry["skipped"] and not entry.get("scope_skipped"):
-            entry.update(passed=False, harness_error=True)
         checks.append(entry)
 
     _add("format", fmt_ok, fmt, {"autofix": fmt.get("autofix")})

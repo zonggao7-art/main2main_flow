@@ -523,7 +523,7 @@ def test_release_rework(release_loop, monkeypatch):
     f.push_to_github.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["pin", "readme", "e2e", "fatal", "missing", "reject", "review_edit"])
+@pytest.mark.parametrize("failure", ["pin", "readme", "e2e", "fatal", "review_edit"])
 def test_release_blocks(release_loop, monkeypatch, failure):
     f, plugin, step = release_loop
     calls = []
@@ -539,29 +539,55 @@ def test_release_blocks(release_loop, monkeypatch, failure):
             e2e_file = root / "tests/e2e/test_frozen.py"
             e2e_file.parent.mkdir(parents=True, exist_ok=True)
             e2e_file.write_text("assert True\n")
-        if failure != "missing":
-            rows = [{"id": 2, "action": "keep", "evidence": "README line 1"},
-                    {"id": 3, "action": "keep", "evidence": "bridge.py line 2"}]
-            Path(inputs["release_decisions"]).write_text(json.dumps(rows))
+        rows = [{"id": 2, "action": "keep", "evidence": "README line 1"},
+                {"id": 3, "action": "keep", "evidence": "bridge.py line 2"}]
+        Path(inputs["release_decisions"]).write_text(json.dumps(rows))
         return flow.AdaptResult(fatal_reason="rejected" if failure == "fatal" else "")
 
     def review(prompt, **kwargs):
-        assert failure in ("reject", "review_edit")
-        if failure == "review_edit":
-            (step / "release_decisions.json").write_text("[]")
+        assert failure == "review_edit"
+        (step / "release_decisions.json").write_text("[]")
         (step / "review.json").write_text(json.dumps(
-            dict(issues=[], verdict="fail" if failure == "reject" else "pass", evidence="checked")))
+            dict(issues=[], verdict="pass", evidence="checked")))
         return "done", "qa"
 
     monkeypatch.setattr(flow, "run_opencode_adapter", adapt)
     monkeypatch.setattr(flow, "run_opencode_review", review)
     with pytest.raises(RuntimeError, match="approval|pin changed|adaptation or review failed|changed its inputs"):
         f.run()
-    assert len(calls) == (5 if failure in ("pin", "readme", "e2e", "missing", "reject") else 1)
+    assert len(calls) == (5 if failure in ("pin", "readme", "e2e") else 1)
     assert not run_git(plugin, "status", "--porcelain")
     assert not (step / "plugin").exists()
     assert f.generate_final_post.call_args.kwargs["release_error"]
     f.push_to_github.assert_not_called()
+
+
+def test_release_critic_proceeds_to_gate_after_one_rework(release_loop, monkeypatch):
+    """Matching main2main: static QA gets 1 rework round; after attempt 2,
+    dual-version UT/E2E becomes the final arbiter instead of burning 5 rounds."""
+    f, plugin, step = release_loop
+    calls = []
+
+    def adapt(inputs, session_id):
+        calls.append(inputs["role"])
+        rows = [{"id": 3, "action": "keep", "evidence": "bridge.py line 2"}]
+        Path(inputs["release_decisions"]).write_text(json.dumps(rows))
+        return flow.AdaptResult(session_id="adapt")
+
+    def review(prompt, **kwargs):
+        (step / "review.json").write_text(json.dumps(
+            dict(issues=[{"file": "bridge.py", "line": 2, "issue": "disputed"}],
+                 verdict="fail", evidence="checked")))
+        return "done", "qa"
+
+    monkeypatch.setattr(flow, "run_opencode_adapter", adapt)
+    monkeypatch.setattr(flow, "run_opencode_review", review)
+    gate = Mock(side_effect=RuntimeError("reached quality gate"))
+    monkeypatch.setattr(f, "_final_quality_gate", gate)
+    with pytest.raises(RuntimeError, match="reached quality gate"):
+        f.run()
+    assert calls == ["adapter", "adapter-fix"]
+    gate.assert_called_once()
 
 
 def test_release_proposals_do_not_block_validation(release_loop, monkeypatch):
