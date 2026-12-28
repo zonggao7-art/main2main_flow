@@ -523,7 +523,7 @@ def test_release_rework(release_loop, monkeypatch):
     f.push_to_github.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["pin", "readme", "e2e", "fatal", "missing", "reject", "proposal", "review_edit"])
+@pytest.mark.parametrize("failure", ["pin", "readme", "e2e", "fatal", "missing", "reject", "review_edit"])
 def test_release_blocks(release_loop, monkeypatch, failure):
     f, plugin, step = release_loop
     calls = []
@@ -540,14 +540,13 @@ def test_release_blocks(release_loop, monkeypatch, failure):
             e2e_file.parent.mkdir(parents=True, exist_ok=True)
             e2e_file.write_text("assert True\n")
         if failure != "missing":
-            rows = [{"id": 2, "action": "propose" if failure == "proposal" else "keep",
-                     "plan": "change README", "evidence": "README line 1"},
+            rows = [{"id": 2, "action": "keep", "evidence": "README line 1"},
                     {"id": 3, "action": "keep", "evidence": "bridge.py line 2"}]
             Path(inputs["release_decisions"]).write_text(json.dumps(rows))
         return flow.AdaptResult(fatal_reason="rejected" if failure == "fatal" else "")
 
     def review(prompt, **kwargs):
-        assert failure in ("reject", "proposal", "review_edit")
+        assert failure in ("reject", "review_edit")
         if failure == "review_edit":
             (step / "release_decisions.json").write_text("[]")
         (step / "review.json").write_text(json.dumps(
@@ -563,6 +562,35 @@ def test_release_blocks(release_loop, monkeypatch, failure):
     assert not (step / "plugin").exists()
     assert f.generate_final_post.call_args.kwargs["release_error"]
     f.push_to_github.assert_not_called()
+
+
+def test_release_proposals_do_not_block_validation(release_loop, monkeypatch):
+    """Advisory 'propose' entries for protected files are recorded in the report
+    without blocking dual-version validation."""
+    f, plugin, step = release_loop
+
+    def adapt(inputs, session_id):
+        rows = [
+            {"id": 2, "action": "propose", "plan": "Update README version table manually",
+             "evidence": "README.md is protected"},
+            {"id": 3, "action": "keep", "evidence": "bridge.py keeps 1.2.0 guard"},
+        ]
+        Path(inputs["release_decisions"]).write_text(json.dumps(rows))
+        return flow.AdaptResult(session_id="adapt")
+
+    def review(prompt, **kwargs):
+        (step / "review.json").write_text(json.dumps(
+            dict(issues=[], evidence="verified all hits", verdict="pass")))
+        return "done", "qa"
+
+    monkeypatch.setattr(flow, "run_opencode_adapter", adapt)
+    monkeypatch.setattr(flow, "run_opencode_review", review)
+    gate = Mock(side_effect=RuntimeError("reached quality gate"))
+    monkeypatch.setattr(f, "_final_quality_gate", gate)
+    with pytest.raises(RuntimeError, match="reached quality gate"):
+        f.run()
+    gate.assert_called_once()
+    assert f._release_review.proposals == [2]
 
 
 def test_release_reverts_forbidden_edit_and_recovers(release_loop, monkeypatch):

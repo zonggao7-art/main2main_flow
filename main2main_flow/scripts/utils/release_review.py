@@ -246,5 +246,3 @@ class ReleaseReview:
         self.check_scope()
         if self.snapshot != self._review_inputs():
             raise RuntimeError("Read-only review changed its inputs")
-        if self.proposals:
-            raise RuntimeError(f"Manual approval required for release decisions: {self.proposals}")

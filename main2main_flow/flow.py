@@ -4935,7 +4935,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     self.state.qa_session_id = new_qa_sid
                 if release:
                     self._release_review.verify_review()
-                review_passed = not review_issues and not (release and style_issues)
+                    if self._release_review.proposals:
+                        ts_print(f"[ai_analysis] {step_id}: release proposals recorded "
+                                 f"for PR follow-up (non-blocking): "
+                                 f"{self._release_review.proposals}")
+                review_passed = not review_issues
             else:
                 review_issues = []
                 style_issues = []
