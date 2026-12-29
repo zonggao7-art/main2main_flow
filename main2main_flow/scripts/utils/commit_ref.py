@@ -76,7 +76,7 @@ def _replace_in_tracked_files(
         inventory.update(hits=[], skipped=[], search="git ls-files --stage -z + literal bytes, exclude NUL")
     for path in _tracked_files(repo, inventory["skipped"] if release else None):
         if not path.is_file():
-            if release:
+            if release and not dry_run:
                 raise ValueError(f"Missing tracked file: {path}")
             continue
         data = path.read_bytes()

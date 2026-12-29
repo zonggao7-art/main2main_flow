@@ -11,8 +11,9 @@ Read the actual definitions and callers in old {old_vllm_path}, target {release_
 and fixed development {vllm_path}. Only edit plugin {ascend_path}. Never commit or stage changes.
 Protected files that must NEVER be edited: .github/*, docs/*, release_notes/*,
 README*, CHANGELOG*, *.md, *.rst, and tests/e2e/* files that do NOT contain old-release hits.
-You MAY edit/delete obsolete files under vllm_ascend/*, edit/add unit tests under tests/ut/*,
+You MAY edit/delete obsolete files under vllm_ascend/*, edit existing unit tests under tests/ut/*,
 and update version guards in tests/e2e/* files that already reference the old release tag.
+Do NOT create new untracked files inside {ascend_path}.
 Engineering red lines (mandatory):
 - Express all dual-version branches with explicit vllm_version_is("<target>") checks; NEVER use
   hasattr/getattr or try/except probing to detect vLLM version.

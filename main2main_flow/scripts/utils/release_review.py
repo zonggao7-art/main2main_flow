@@ -109,20 +109,15 @@ class ReleaseReview:
                 if name:
                     reverted.append(f"{name} (staged_edit)")
 
-        # 3. Remove untracked files only when they fall outside allowed source/UT dirs.
+        # 3. Remove untracked files created inside the plugin checkout so final_target.patch never misses files.
         untracked = [p for p in run_git(self.plugin, "ls-files", "--others", "--exclude-standard").splitlines() if p]
         for name in untracked:
-            parts = Path(name).parts
-            allowed_new = bool(parts and (parts[0] == "vllm_ascend" or (
-                len(parts) >= 2 and parts[0] == "tests" and parts[1] in ("ut", "unit")
-            ))) and not _forbidden_edit_reason(self.plugin, name, allowed_e2e=self.allowed_e2e)
-            if not allowed_new:
-                full = self.plugin / name
-                if full.is_dir() and not full.is_symlink():
-                    shutil.rmtree(full)
-                elif full.exists() or full.is_symlink():
-                    full.unlink()
-                reverted.append(f"{name} (untracked_file)")
+            full = self.plugin / name
+            if full.is_dir() and not full.is_symlink():
+                shutil.rmtree(full)
+            elif full.exists() or full.is_symlink():
+                full.unlink()
+            reverted.append(f"{name} (untracked_file)")
 
         # 4. Revert tracked edits that violate hard protection boundaries.
         paths = run_git_bytes(self.plugin, "diff", "--name-only", "--no-renames", "-z", "HEAD")
@@ -158,24 +153,17 @@ class ReleaseReview:
             if run_git(repo, "rev-parse", "HEAD").strip() != source["commit"] or (
                     name != "plugin" and run_git(repo, "status", "--porcelain")):
                 raise RuntimeError(f"Release source changed: {name}")
-        if run_git(self.plugin, "diff", "--cached", "--name-only"):
-            raise RuntimeError("Staged edits require manual approval")
-        for name in run_git(self.plugin, "ls-files", "--others", "--exclude-standard").splitlines():
-            if not name:
-                continue
-            parts = Path(name).parts
-            allowed_new = bool(parts and (parts[0] == "vllm_ascend" or (
-                len(parts) >= 2 and parts[0] == "tests" and parts[1] in ("ut", "unit")
-            ))) and not _forbidden_edit_reason(self.plugin, name, allowed_e2e=self.allowed_e2e)
-            if not allowed_new:
-                raise RuntimeError(f"Untracked edit requires manual approval: {name}")
+        if run_git(self.plugin, "ls-files", "--others", "--exclude-standard") or run_git(
+                self.plugin, "diff", "--cached", "--name-only"):
+            raise RuntimeError("Untracked or staged edits require manual approval")
         paths = run_git_bytes(self.plugin, "diff", "--name-only", "--no-renames", "-z", "HEAD")
         self.changed = set(paths.decode().split(chr(0))) - {"", *self.markers}
         for name in sorted(self.changed):
             reason = _forbidden_edit_reason(self.plugin, name, allowed_e2e=self.allowed_e2e)
             if reason:
                 raise RuntimeError(f"Manual approval required ({reason}): {name}")
-        if run_git(self.plugin, "diff", "--summary", "HEAD"):
+        summary = run_git(self.plugin, "diff", "--summary", "HEAD")
+        if any(line.strip().startswith("mode change ") for line in summary.splitlines()):
             raise RuntimeError("Manual approval required for file mode changes")
 
     def scan_remaining(self):
@@ -230,6 +218,8 @@ class ReleaseReview:
     def refresh_snapshot(self):
         """Re-scan remaining hits and refresh snapshot after valid gate/format edits."""
         self.check_scope()
+        if not self.decisions.is_file():
+            self.decisions.write_text("[]", encoding="utf8")
         after = self.scan_remaining()
         after["needs_approval"] = list(self.proposals)
         self.after.write_text(json.dumps(after, indent=2, ensure_ascii=False), encoding="utf8")

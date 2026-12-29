@@ -4022,7 +4022,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             self._release_review.check_scope()
             # Keep the review snapshot synchronized with valid gate-fix edits
             # so subsequent gate/publish checks do not false-fail on tree drift.
-            self._release_review.refresh_snapshot()
+            self._release_review.reconcile()
             step = self.state.steps[self.state.current_step]
             folder = self._release_review.plugin.parent
             self._capture_step_patch(self.state.vllm_ascend_path, folder, step["id"])
