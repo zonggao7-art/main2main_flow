@@ -1458,7 +1458,6 @@ def _run_batch_job(job: dict) -> dict:
     if job.get("release_upgrade"):
         report.unlink(missing_ok=True)
         env["MAIN2MAIN_UT_LANE_REPORT"] = str(report.resolve())
-        env["PYTEST_ADDOPTS"] = "-p no:cacheprovider"
     if job["vllm_version"]:
         # A raw git worktree has no installed vllm metadata, so
         # vllm_ascend.utils.vllm_version_is cannot infer the lane from

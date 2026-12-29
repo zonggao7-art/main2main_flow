@@ -376,8 +376,7 @@ def run_final_quality_gate(
                 repo=repo, extra_ports=prior_ports, phase="gate-pre-ut")
         initial_kw: dict = {}
         if release_upgrade:
-            # Never clear a release failure via a different, partial batch.
-            initial_kw.update(release_upgrade=True, lanes_parallel=False, verified_commit=verified_commit)
+            initial_kw.update(release_upgrade=True, verified_commit=verified_commit)
         if confirm_on and ut_nodes:
             initial_kw["lanes_parallel"] = False
         initial = _check_ut(

@@ -13,33 +13,38 @@ from .utils import (
 _AUTO_DECISIONS = ("update_marker", "update_build_default", "auto_keep")
 
 
-def _forbidden_edit_reason(plugin: Path, name: str) -> str:
+def _forbidden_edit_reason(plugin: Path, name: str, *, allowed_e2e: set[str] | None = None) -> str:
     """Return a non-empty reason if *name* is outside the allowed release edit scope.
 
-    Allowed (Plan A — aligned with main2main):
-      - Plugin source files (e.g. vllm_ascend/**) and non-E2E tests (e.g. tests/ut/**)
-        so the adapter can remove obsolete version guards, clean up comments, format,
-        and apply necessary compatibility fixes verified by QA + dual-version gates.
+    Allowed (aligned with main2main and PR #26556):
+      - Plugin source files (vllm_ascend/**), including deleting obsolete patch files
+      - Non-E2E unit tests (tests/ut/**, tests/unit/**), including new test files
+      - E2E test files that already contain old-release version hits (allowed_e2e)
     Forbidden (hard boundaries):
       - .github/ (except markers already updated by the system)
-      - tests/e2e/ (E2E test cases are frozen, matching main2main)
+      - Other tests/e2e/ files without old-release hits
       - docs/, release_notes/, README*, CHANGELOG*, *.md, *.rst
-      - symlinks or missing non-regular files
+      - symlinks
     """
     path = plugin / name
     parts = Path(name).parts
     if path.is_symlink():
         return "symlink"
-    if not path.is_file():
-        return "non_regular_file"
     if parts and parts[0] == ".github":
         return "protected_ci_or_pin"
     if len(parts) >= 2 and parts[0] == "tests" and parts[1] == "e2e":
-        return "protected_e2e_test"
+        if not allowed_e2e or name not in allowed_e2e:
+            return "protected_e2e_test"
     if set(parts) & {"docs", "release_notes"}:
         return "protected_docs"
     if path.name.startswith(("README", "CHANGELOG")) or path.suffix.lower() in (".md", ".rst"):
         return "protected_docs"
+    if not path.exists():
+        # Allow deleting obsolete files under vllm_ascend/ or tests/ut/ (e.g. obsolete patches).
+        if not parts or parts[0] not in ("vllm_ascend", "tests"):
+            return "non_regular_file"
+    elif not path.is_file():
+        return "non_regular_file"
     return ""
 
 
@@ -59,6 +64,10 @@ class ReleaseReview:
         self.hits = {
             i: h for i, h in enumerate(record["hits"], 1)
             if h["decision"] not in _AUTO_DECISIONS
+        }
+        self.allowed_e2e = {
+            h["path"] for h in record["hits"]
+            if h["path"].startswith("tests/e2e/")
         }
         self.changed: set[str] = set()
         self.snapshot = None
@@ -100,21 +109,26 @@ class ReleaseReview:
                 if name:
                     reverted.append(f"{name} (staged_edit)")
 
-        # 3. Remove untracked files created inside the plugin checkout.
+        # 3. Remove untracked files only when they fall outside allowed source/UT dirs.
         untracked = [p for p in run_git(self.plugin, "ls-files", "--others", "--exclude-standard").splitlines() if p]
         for name in untracked:
-            full = self.plugin / name
-            if full.is_dir() and not full.is_symlink():
-                shutil.rmtree(full)
-            elif full.exists() or full.is_symlink():
-                full.unlink()
-            reverted.append(f"{name} (untracked_file)")
+            parts = Path(name).parts
+            allowed_new = bool(parts and (parts[0] == "vllm_ascend" or (
+                len(parts) >= 2 and parts[0] == "tests" and parts[1] in ("ut", "unit")
+            ))) and not _forbidden_edit_reason(self.plugin, name, allowed_e2e=self.allowed_e2e)
+            if not allowed_new:
+                full = self.plugin / name
+                if full.is_dir() and not full.is_symlink():
+                    shutil.rmtree(full)
+                elif full.exists() or full.is_symlink():
+                    full.unlink()
+                reverted.append(f"{name} (untracked_file)")
 
         # 4. Revert tracked edits that violate hard protection boundaries.
         paths = run_git_bytes(self.plugin, "diff", "--name-only", "--no-renames", "-z", "HEAD")
         changed = set(paths.decode().split("\0")) - {"", *self.markers}
         for name in sorted(changed):
-            reason = _forbidden_edit_reason(self.plugin, name)
+            reason = _forbidden_edit_reason(self.plugin, name, allowed_e2e=self.allowed_e2e)
             if reason:
                 run_git(self.plugin, "checkout", "HEAD", "--", name)
                 reverted.append(f"{name} ({reason})")
@@ -144,13 +158,21 @@ class ReleaseReview:
             if run_git(repo, "rev-parse", "HEAD").strip() != source["commit"] or (
                     name != "plugin" and run_git(repo, "status", "--porcelain")):
                 raise RuntimeError(f"Release source changed: {name}")
-        if run_git(self.plugin, "ls-files", "--others", "--exclude-standard") or run_git(
-                self.plugin, "diff", "--cached", "--name-only"):
-            raise RuntimeError("Untracked or staged edits require manual approval")
+        if run_git(self.plugin, "diff", "--cached", "--name-only"):
+            raise RuntimeError("Staged edits require manual approval")
+        for name in run_git(self.plugin, "ls-files", "--others", "--exclude-standard").splitlines():
+            if not name:
+                continue
+            parts = Path(name).parts
+            allowed_new = bool(parts and (parts[0] == "vllm_ascend" or (
+                len(parts) >= 2 and parts[0] == "tests" and parts[1] in ("ut", "unit")
+            ))) and not _forbidden_edit_reason(self.plugin, name, allowed_e2e=self.allowed_e2e)
+            if not allowed_new:
+                raise RuntimeError(f"Untracked edit requires manual approval: {name}")
         paths = run_git_bytes(self.plugin, "diff", "--name-only", "--no-renames", "-z", "HEAD")
         self.changed = set(paths.decode().split(chr(0))) - {"", *self.markers}
         for name in sorted(self.changed):
-            reason = _forbidden_edit_reason(self.plugin, name)
+            reason = _forbidden_edit_reason(self.plugin, name, allowed_e2e=self.allowed_e2e)
             if reason:
                 raise RuntimeError(f"Manual approval required ({reason}): {name}")
         if run_git(self.plugin, "diff", "--summary", "HEAD"):

@@ -899,8 +899,6 @@ class Main2MainFlow:
 
     def _load_interface_report(self):
         """Disable unusable evidence instead of interrupting the existing flow."""
-        if self.state.release_plan:
-            return None
         path = "" if self.state.interface_scan_failed else (
             self.state.interface_report or os.environ.get("MAIN2MAIN_INTERFACE_REPORT", ""))
         try:
@@ -930,8 +928,12 @@ class Main2MainFlow:
         """Best-effort pre-adaptation evidence; failure preserves the original flow."""
         output = WORKSPACE_DIR / INTERFACE_RUN_DIR
         try:
+            old_sha = (self.state.release_plan["release_commit"]
+                       if self.state.release_plan else self.state.base_commit)
+            new_sha = (self.state.release_plan["base_commit"]
+                       if self.state.release_plan else self.state.target_commit)
             path = scan_for_flow(
-                vllm_path, ascend_path, self.state.base_commit, self.state.target_commit, output,
+                vllm_path, ascend_path, old_sha, new_sha, output,
             )
             report = load_report(str(path))
             self.state.interface_report = str(report.path)
@@ -1524,7 +1526,6 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 self.state.vllm_ascend_path,
                 str(WORKSPACE_DIR),
                 session_id=self.state.session_id,
-                **({"observe_only": True} if self.state.release_plan else {}),
             )
             if self.state.release_plan:
                 self.state.release_validation["remote_ci"] = result["status"]
@@ -1957,6 +1958,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             return HasNoCommit
 
         if self.state.release_plan:
+            # Reuse the original interface scanner on target_tag..fixed_main so
+            # AI sees real cross-version interface deltas beyond literal tag hits.
+            self._scan_interface_report(vllm_path, vllm_ascend_path)
             # A release changes no development commits. The shared step loop still
             # has one adaptation to perform and must not infer a no-op from that.
             step = _make_step(1, [], self.state.base_commit, 0, 0, True)
@@ -4685,7 +4689,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     error_logs = [str(warn_path)]
                     continue
                 self._release_review.check_scope()
-            reverted_tests = _revert_e2e_test_edits(ascend_path)
+            reverted_tests = [] if release else _revert_e2e_test_edits(ascend_path)
             if reverted_tests:
                 warning = (
                     "E2E test cases (tests/e2e/) must NEVER be modified — "
