@@ -1,21 +1,17 @@
 """CPU-UT batch runner for the main2main quality gate.
 
-Standalone module (not embedded in pre_ci_check.py): collects the
-CPU-routed ``tests/ut`` files and runs them in a single-process pytest
-batch against the target main vllm checkout, mirroring vllm-ascend's
-``run_selected_tests.sh`` cpu-ut batch.
+Tag upgrades run the selected CPU files against main, then the verified
+release tag. Each invocation uses pytest-xdist with eight workers. Commit
+upgrades keep the existing configurable shards and lane parallelism.
 
 Key mechanisms:
 - **Fake npu-smi on the PATH**: vllm-ascend's tests/ut/conftest.py checks
   ``npu-smi info`` to decide whether to mock torch_npu.  A fake npu-smi
   (exit 1) forces the mock path even on an NPU runner, exactly like CI's
   CPU runner.
-- **Single-process-per-shard batch**: ALL files in one pytest process per
-  shard (CI-aligned, fast) in pytest's collection order — no per-file
-  isolation list, which would rot as upstream's tests evolve (see the order
-  note in _collect_cpu_ut_files and the polluter note in check_ut).  Shards
-  are contiguous slices of that order so no test gains a predecessor; the
-  per-test cost is uniform, so MAIN2MAIN_UT_SHARDS scales near-linearly.
+- **Tag isolation**: only the selected vllm package goes on the import
+  path. Each worker has a unique RPC base and the controller verifies
+  all workers tested the same checkout and collected the same nodes.
 - **--continue-on-collection-errors**: one file failing to import no
   longer aborts the whole batch and masks every other test.
 - **ut_namespace plugin**: PYTHONPATH=<ascend>:<vllm> makes
@@ -44,6 +40,7 @@ from main2main_flow.scripts.utils.utils import (
     ts_print,
 )
 
+_TAG_UT_WORKERS = 8
 _BALANCE_TAG_BODY_TEST = "test_schedule_body_matches_pinned_release_tag"
 
 # Fixed ports bound by vllm-ascend's disaggregated_prefill_v1 proxy example
@@ -766,7 +763,12 @@ def _build_ut_env(repo: Path, vllm_path: str | Path,
     # (py3.11+) gives -m the console-script sys.path semantics on both
     # invocation paths — invocation parity with upstream, whatever the
     # batch ends up importing.
-    env["PYTHONSAFEPATH"] = "1"
+    if release_upgrade:
+        # Proxy tests start independent scripts and python -m processes from
+        # temporary directories. Only the pytest parent should use safe_path.
+        env.pop("PYTHONSAFEPATH", None)
+    else:
+        env["PYTHONSAFEPATH"] = "1"
     # Match CI: offline mode so get_model_file / hf_hub_download
     # fails immediately (385s→0.5s for test_maybe_update_config_
     # non_directory_raises) instead of retrying network timeouts.
@@ -1442,6 +1444,79 @@ def _run_batch_process(cmd: list[str], *, cwd: str, env: dict,
     return code, timed_out, "".join(parts)
 
 
+def _link_ut_dir(source: Path, link: Path) -> None:
+    if os.name == "nt":
+        # A junction does not require the Windows symlink privilege.
+        import _winapi
+        _winapi.CreateJunction(str(source), str(link))
+    else:
+        link.symlink_to(source, target_is_directory=True)
+
+
+def _tag_ut_package(job: dict) -> Path:
+    """Expose only the selected vllm package, including in spawned interpreters."""
+    tree = Path(job["vllm_tree"]).resolve()
+    package = tree / "vllm"
+    root = Path(job["fake_bin_dir"]) / ("tag" if job["vllm_version"] else "main")
+    root.mkdir()
+    view = root / "vllm"
+    tag = job["vllm_version"]
+    if not tag or (package / "_version.py").exists() or not (package / "version.py").exists():
+        _link_ut_dir(package, view)
+        return root
+
+    # An unbuilt release worktree lacks setuptools-scm metadata. Publish the
+    # verified tag in the private import view only; a process-wide VLLM_VERSION
+    # would override the fallback that test_vllm_version_is must exercise.
+    commit = job.get("verified_commit")
+    head = run_git(tree, "rev-parse", "HEAD").strip()
+    if not head or not (head == commit if commit else
+                        "v" + tag in run_git(tree, "tag", "--points-at", "HEAD").splitlines()):
+        raise ValueError("Release checkout does not match the verified tag")
+    from packaging.version import Version
+    parsed = Version(tag)
+    version_tuple = parsed.release + ((f"{parsed.pre[0]}{parsed.pre[1]}",) if parsed.pre else ())
+    view.mkdir()
+    for entry in package.iterdir():
+        if entry.name == "__pycache__":
+            continue
+        dest = view / entry.name
+        if entry.is_dir():
+            _link_ut_dir(entry, dest)
+        elif os.name == "nt":
+            os.link(entry, dest)
+        else:
+            dest.symlink_to(entry)
+    (view / "_version.py").write_text(
+        f"__version__ = {tag!r}\n__version_tuple__ = {version_tuple!r}\n", encoding="utf8")
+    return root
+
+
+def _batch_env(job: dict, report: Path) -> dict[str, str]:
+    tag = job.get("release_upgrade", False)
+    tree = _tag_ut_package(job) if tag else Path(job["vllm_tree"])
+    env = _build_ut_env(job["repo"], tree,
+                        job["fake_bin_dir"], release_upgrade=tag)
+    if tag:
+        env["MAIN2MAIN_UT_RPC_ROOT"] = str(tree)
+        env["MAIN2MAIN_UT_LANE"] = "release" if job["vllm_version"] else "main"
+        env["PYTHONUTF8"] = "1"
+        env["MAIN2MAIN_UT_LANE_REPORT"] = str(report.resolve())
+    elif job["vllm_version"]:
+        # A raw git worktree has no installed vllm metadata, so
+        # vllm_ascend.utils.vllm_version_is cannot infer the lane from
+        # __version__ — VLLM_VERSION forces release guards to resolve the
+        # way CI's release leg does.
+        env["VLLM_VERSION"] = job["vllm_version"]
+    if job["multi"] or tag:
+        # N concurrent pytest processes on one box: let each own a single
+        # BLAS/OpenMP worker instead of every process spawning cpu_count.
+        for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                    "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env[key] = "1"
+    return env
+
+
 def _run_batch_job(job: dict) -> dict:
     """Run ONE (lane, shard) pytest batch.  Never raises.
 
@@ -1452,24 +1527,8 @@ def _run_batch_job(job: dict) -> dict:
     another shard's genuine failure — the mirror image of the phantom-node
     bug (run 48621545587).
     """
-    env = _build_ut_env(job["repo"], Path(job["vllm_tree"]),
-                        job["fake_bin_dir"], release_upgrade=job.get("release_upgrade", False))
     report = Path(str(job["part_path"]) + UT_LANE_SUFFIX)
-    if job.get("release_upgrade"):
-        report.unlink(missing_ok=True)
-        env["MAIN2MAIN_UT_LANE_REPORT"] = str(report.resolve())
-    if job["vllm_version"]:
-        # A raw git worktree has no installed vllm metadata, so
-        # vllm_ascend.utils.vllm_version_is cannot infer the lane from
-        # __version__ — VLLM_VERSION forces release guards to resolve the
-        # way CI's release leg does.
-        env["VLLM_VERSION"] = job["vllm_version"]
-    if job["multi"]:
-        # N concurrent pytest processes on one box: let each own a single
-        # BLAS/OpenMP worker instead of every process spawning cpu_count.
-        for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS",
-                    "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-            env[key] = "1"
+    env: dict[str, str] = {}
     targets = job["targets"]
     arguments = None
     if job.get("release_upgrade") and os.name == "nt" and len(subprocess.list2cmdline(targets)) > 30000:
@@ -1478,7 +1537,6 @@ def _run_batch_job(job: dict) -> dict:
             raise ValueError("Invalid multiline pytest target")
         arguments = Path(str(job["part_path"]) + UT_ARGUMENTS_SUFFIX).resolve()
         arguments.write_text("\n".join(targets) + "\n", encoding="utf8")
-        env["PYTHONUTF8"] = "1"
         targets = ["@" + str(arguments)]
     cmd = [*job["pytest_cmd"], "-q", "--tb=short", "--no-header",
            # --continue-on-collection-errors: a single file that fails to
@@ -1490,16 +1548,22 @@ def _run_batch_job(job: dict) -> dict:
            # pre-register the ascend dir so the batch matches real CI.
            "--continue-on-collection-errors",
            "-p", "main2main_flow.scripts.utils.ut_namespace",
-           *targets, "-k", job["exclude_expr"]]
+           *targets]
+    if job["exclude_expr"]:
+        cmd.extend(["-k", job["exclude_expr"]])
     out = ""
     code = -1
     timed_out = False
-    ts_print(f"\n[pre_ci] ut: === batch [{job['label']}/{job['run_name']}] "
-             f"PYTHONPATH={env.get('PYTHONPATH', '')} ===")
     part = Path(job["part_path"])
     out_path = part.with_name(part.name + ".stdout")
     err_path = part.with_name(part.name + ".stderr")
+    started = time.monotonic()
     try:
+        if job.get("release_upgrade"):
+            report.unlink(missing_ok=True)
+        env = _batch_env(job, report)
+        ts_print(f"\n[pre_ci] ut: === batch [{job['label']}/{job['run_name']}] "
+                 f"PYTHONPATH={env.get('PYTHONPATH', '')} ===")
         code, timed_out, raw = _run_batch_process(
             cmd, cwd=str(job["repo"]), env=env,
             timeout=job["timeout"], out_path=out_path, err_path=err_path,
@@ -1541,6 +1605,7 @@ def _run_batch_job(job: dict) -> dict:
         **job,
         "exit": code,
         "timed_out": timed_out,
+        "elapsed_s": round(time.monotonic() - started, 2),
         "target_files": {t.split("::", 1)[0].removeprefix("./")
                          for t in job["targets"]},
     }
@@ -1550,28 +1615,25 @@ def _validate_lane(job: dict) -> dict:
     """Do not infer a runtime version from the requested environment variable."""
     expected = job["vllm_version"]
     lane = dict(job.get("imports") or {}, lane="release" if expected else "main",
-                shard=job["shard"], exit=job["exit"], failures={})
+                shard=job["shard"], exit=job["exit"], failures={},
+                elapsed_s=job.get("elapsed_s"), targets=len(job["targets"]))
     actual = lane.get("version", "").split("+")[0].removeprefix("v")
     if lane.get("import_error"):
         lane["problem"] = "environment: " + lane["import_error"]
     elif not actual or not lane.get("plugin_file") or not lane.get("vllm_file"):
         lane["problem"] = "tool: missing runtime evidence"
-    elif (not Path(lane["vllm_file"]).is_relative_to(Path(job["vllm_tree"]).resolve() / "vllm")
+    elif lane.get("workers") != _TAG_UT_WORKERS:
+        lane["problem"] = "tool: incomplete xdist worker evidence"
+    elif (not Path(lane["vllm_file"]).is_file()
+          or not (Path(job["vllm_tree"]) / "vllm/__init__.py").is_file()
+          or not Path(lane["vllm_file"]).samefile(Path(job["vllm_tree"]) / "vllm/__init__.py")
           or not Path(lane["plugin_file"]).is_relative_to(Path(job["repo"]).resolve() / "vllm_ascend")
-          or lane.get("override") != expected):
+          or lane.get("override") != ""):
         lane["problem"] = "version: wrong checkout or version override"
     elif expected and actual != expected:
-        # Generated _version.py can be absent on a source checkout.
-        # The original fetch uses --no-tags. In that case the flow has already
-        # checked FETCH_HEAD against the peeled upstream tag during preparation.
-        commit = job.get("verified_commit")
-        if actual != "dev" or not (
-            run_git(job["vllm_tree"], "rev-parse", "HEAD").strip() == commit if commit else
-            "v" + expected in run_git(job["vllm_tree"], "tag", "--points-at", "HEAD").splitlines()
-        ):
-            lane["problem"] = f"version: expected {expected}, loaded {actual}"
-        else:
-            lane["source_tag"] = "v" + expected
+        lane["problem"] = f"version: expected {expected}, loaded {actual}"
+    elif expected:
+        lane["source_tag"] = "v" + expected
     if not lane.get("problem"):
         if job["exit"] == 0 and (lane.get("failed") or lane.get("error")):
             lane["problem"] = "tool: failure counts contradict successful exit"
@@ -1590,21 +1652,12 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
              log_path: Path | str | None = None,
              lanes_parallel: bool | None = None, release_upgrade: bool = False,
              verified_commit: str = "") -> dict:
-    """Run the CPU-UT batch, aligned with CI's single-process execution.
+    """Run the CPU-routed tests selected by the plugin's CI configuration.
 
-    Runs the same CPU-routed tests/ut/* files as CI's CPU runner
-    (linux-amd64-cpu-8-hk), but on whatever machine main2main runs on.
-    Mirrors vllm-ascend's ``run_selected_tests.sh`` cpu-ut batch: ALL files
-    in ONE pytest process per lane (CI runs 2044 tests in ~44s; per-file
-    subprocess isolation cost ~5 min per version).  ``MAIN2MAIN_UT_SHARDS``
-    splits a lane into contiguous chunks that run concurrently — same
-    collection order, fewer predecessors per test.
+    Tag upgrades run main and then the verified tag, each as one pytest
+    invocation using eight xdist workers. Commit upgrades retain their
+    configurable lane parallelism, contiguous shards and version override.
 
-    Runs the batch against the target main vllm checkout (``vllm_path``).
-    When ``vllm_release_path`` (a worktree of the pinned release tag) and
-    ``release_tag`` are also given, a SECOND batch runs against the
-    release tree with ``VLLM_VERSION`` set — CI's release leg has no
-    cpu-ut, so this is the only UT-level signal for the release lane.
     Release-batch node IDs listed in ``release_ut_baseline.json`` are
     reported but never block (pre-existing release-lane failures are not
     the adaptation's fault), and a release-lane node that this run's
@@ -1647,10 +1700,8 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     ``blocking_unparsed`` (timeout / collection-crash blockers with no node
     granularity), which lets the caller re-run exactly the failures serially.
 
-    Env mirrors CI: venv with --system-site-packages + numpy==1.26.4
-    (from triton-ascend metadata) + PYTHONPATH=ascend:vllm.  torch_npu
-    is mocked by conftest, so the venv python's C-extension issue that
-    broke A2-NPU-UT in PR #13657 does not apply here.
+    The shared venv uses system site packages plus the runner's NumPy
+    constraint. The CPU conftest provides the torch_npu mocks.
 
     Returns dict with ``violations`` (failing test node IDs) and
     ``detail``.  Empty violations + non-skipped → pass.
@@ -1666,13 +1717,10 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
         return {"violations": [], "detail": "no vllm path", "skipped": True,
                 "log_path": "", "venv_python": ""}
 
-    ts_print(f"\n[pre_ci] ut: collected {len(cpu_files)} CPU test files "
-             f"(single process, NPU-convention a2/ and a3_2/ excluded)")
+    strategy = f"{_TAG_UT_WORKERS} xdist workers per version" if release_upgrade else "single process per shard"
+    ts_print(f"\n[pre_ci] ut: collected {len(cpu_files)} CPU test files ({strategy})")
 
-    # Reduced re-run (the gate's fix loop): target only the node IDs the
-    # previous round failed.  The batch is one pytest process either way, so
-    # this is the same lane shape with a narrower target list — see the
-    # ``node_ids`` docstring for why it is never the final word.
+    # A reduced retry is always followed by a full confirmation.
     reduced = bool(node_ids)
     pytest_targets = list(node_ids) if node_ids else list(cpu_files)
     if reduced:
@@ -1702,7 +1750,15 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     # upstream, not a correctness knob.  Prefer the venv's pytest script;
     # fall back loudly if it is missing.
     pytest_cmd = [pytest_bin]
-    if venv_dir:
+    if release_upgrade:
+        # -P applies only to the controller. Let proxy children import their scripts.
+        pytest_cmd = [venv_python or sys.executable]
+        if sys.version_info >= (3, 11):
+            pytest_cmd.append("-P")
+        pytest_cmd += ["-m", "pytest", "-n", str(_TAG_UT_WORKERS)]
+        if os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
+            pytest_cmd += ["-p", "xdist.plugin"]
+    elif venv_dir:
         venv_pytest = Path(venv_python).parent / "pytest"
         if venv_pytest.exists():
             pytest_cmd = [str(venv_pytest)]
@@ -1810,9 +1866,8 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
         release_install = _install_missing_release_requirements(
             venv_python, Path(vllm_release_path))
 
-    # A reduced run is a handful of node IDs: splitting it would only add
-    # process startups and re-imports.
-    chunks = _split_targets(pytest_targets, 1 if reduced else _ut_shards())
+    # xdist already distributes the whole batch. Avoid multiplying workers by shards.
+    chunks = _split_targets(pytest_targets, 1 if reduced or release_upgrade else _ut_shards())
     shard_count = len(chunks)
     # A reduced run's budget is 10 min (a hung import must not burn the
     # gate); a FULL shard keeps the batch's 20 min — the shards run
@@ -1822,8 +1877,8 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
 
     jobs: list[dict] = []
     for label, batch_vllm, vllm_version in versions:
-        lane_exclude = f"not {_BALANCE_TAG_BODY_TEST}"
-        if vllm_version:
+        lane_exclude = "" if release_upgrade else f"not {_BALANCE_TAG_BODY_TEST}"
+        if vllm_version and not release_upgrade:
             # test_vllm_version_is unit-tests the VLLM_VERSION env fallback
             # with a mocked env; the release batch sets VLLM_VERSION for
             # real, so the fallback path is unreachable and the test fails
@@ -1835,8 +1890,9 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             if vllm_version:
                 # Both lanes land in the SAME ut_full.log under labeled
                 # headers — fix mode greps one file for either lane.
-                tag = (f"[{label}] release-lane batch "
-                       f"(VLLM_VERSION={vllm_version})")
+                tag = f"[{label}] release-lane batch"
+                if not release_upgrade:
+                    tag += f" (VLLM_VERSION={vllm_version})"
                 if shard_count > 1:
                     tag += f" shard {idx + 1}/{shard_count}"
                 header = f"\n##### {tag} #####\n"
@@ -1901,11 +1957,10 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             ts_print(f"[pre_ci] ut: {len(jobs)} pytest job(s) — "
                      f"{len(versions)} lane(s) x {shard_count} shard(s)")
 
-        # Lanes are independent processes over different vllm trees; only
-        # MAIN2MAIN_UT_LANES_PARALLEL=0 (or an explicit lanes_parallel=False
-        # from the gate's serial confirmation) keeps them strictly serialized.
-        parallel_mode = (_ut_lanes_parallel()
-                         if lanes_parallel is None else bool(lanes_parallel))
+        # xdist offsets proxy ports per worker, but a second controller
+        # would reuse those same offsets. Always finish one Tag lane first.
+        parallel_mode = not release_upgrade and (
+            _ut_lanes_parallel() if lanes_parallel is None else bool(lanes_parallel))
         lanes_ran_parallel = parallel_mode and len(versions) > 1
         if parallel_mode:
             groups = [jobs]
@@ -2152,6 +2207,8 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                       if reduced else f"{len(cpu_files)} files")
         batch_note = ("single-process batch" if shard_count == 1
                       else f"{len(jobs)}-process batch, contiguous shards")
+        if release_upgrade:
+            batch_note = f"serial versions, {_TAG_UT_WORKERS} xdist workers each"
         cleanup_note = ""
         acted = [r for r in port_cleanup
                  if r.get("action") in ("terminated", "killed")]

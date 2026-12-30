@@ -862,3 +862,61 @@ def test_release_mixed_failures(tmp_path, monkeypatch, other):
     else:
         assert scope == {}
     assert not json.loads(path.read_text())["all_passed"]
+
+
+def test_tag_ut_serial_xdist_and_version_metadata(tmp_path, monkeypatch):
+    """Real workers on both checkouts, including the formerly excluded release UT."""
+    import sys
+    from main2main_flow.scripts.utils import ut_check
+
+    plugin, main, target = (tmp_path / name for name in ("plugin", "main", "target"))
+    for tree in (main, target):
+        (tree / "vllm").mkdir(parents=True)
+        (tree / "examples").mkdir()
+        (tree / "examples/__init__.py").write_text("raise AssertionError('upstream examples leaked')")
+    (main / "vllm/__init__.py").write_text('__version__ = "1.4.0.dev1"')
+    (target / "vllm/__init__.py").write_text("from .version import __version__")
+    (target / "vllm/version.py").write_text("from ._version import __version__, __version_tuple__")
+    sha = commit_plugin(target)
+    for folder in ("vllm_ascend", "examples", "tests/ut"):
+        (plugin / folder).mkdir(parents=True)
+    (plugin / "vllm_ascend/__init__.py").touch()
+    (plugin / "examples/local.py").touch()
+    (plugin / "tests/ut/test_lane.py").write_text("""
+import os, subprocess, sys
+from pathlib import Path
+import pytest
+import vllm
+
+@pytest.mark.parametrize("i", range(24))
+def test_vllm_version_is(i, worker_id):
+    lane = os.environ["MAIN2MAIN_UT_LANE"]
+    assert vllm.__version__ == ("1.3.0" if lane == "release" else "1.4.0.dev1")
+    assert "VLLM_VERSION" not in os.environ
+    assert Path(os.environ["VLLM_RPC_BASE_PATH"]).name == worker_id
+    if i == 0:
+        assert not os.getenv("PYTHONSAFEPATH")
+        subprocess.run([sys.executable, "-c", "import examples.local"], check=True)
+""")
+    monkeypatch.setattr(ut_check, "_ensure_ut_venv", lambda _: (tmp_path, sys.executable))
+    monkeypatch.setenv("VLLM_VERSION", "bad")
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    monkeypatch.setenv("MAIN2MAIN_UT_SHARDS", "4")
+    monkeypatch.setenv("MAIN2MAIN_UT_LANES_PARALLEL", "1")
+    monkeypatch.setenv("MAIN2MAIN_UT_PORT_CLEANUP", "0")
+    log = tmp_path / "ut.log"
+    result = ut_check.check_ut(plugin, main, target, "1.3.0", log_path=log, release_upgrade=True,
+                               verified_commit=sha, lanes_parallel=True)
+    assert not result["violations"], log.read_text(encoding="utf8")[-1800:]
+    assert not result["lanes_parallel"] and not result["harness_error"]
+    assert [(x["lane"], x["workers"], x["passed"], x["collected"]) for x in result["lanes"]] == [
+        ("main", 8, 24, 24), ("release", 8, 24, 24)]
+    assert not (target / "vllm/_version.py").exists()
+
+
+def test_tag_ut_missing_worker_evidence_blocks():
+    from main2main_flow.scripts.utils.ut_check import _validate_lane
+
+    lane = _validate_lane(dict(imports=dict(version="1.3.0", workers=7, plugin_file="a", vllm_file="b"),
+                               vllm_version="1.3.0", shard=0, exit=0, targets=["test.py"]))
+    assert lane["problem"] == "tool: incomplete xdist worker evidence"

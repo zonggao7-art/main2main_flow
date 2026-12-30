@@ -95,13 +95,57 @@ def _install_log_handler_guard() -> None:
     logging.FileHandler._open = _open
 
 
-def pytest_configure(config) -> None:  # noqa: ARG001
+class _WorkerEvidence:
+    """The xdist controller does not collect tests or import either package."""
+
+    def __init__(self):
+        self.ids = None
+        self.imports = {}
+        self.problem = ""
+
+    def pytest_xdist_node_collection_finished(self, node, ids):
+        if self.ids is None:
+            self.ids = list(ids)
+        elif self.ids != list(ids):
+            self.problem = "workers collected different tests"
+
+    def pytest_testnodedown(self, node, error):
+        info = getattr(node, "workeroutput", {}).get("main2main_imports")
+        if error or not info:
+            self.problem = f"missing import evidence from {node.gateway.id}: {error}"
+            return
+        self.imports[node.gateway.id] = info
+
+    def summary(self):
+        info = dict(next(iter(self.imports.values()), {}))
+        if not self.ids or any(x != info for x in self.imports.values()):
+            self.problem = "missing collection or inconsistent worker imports"
+        if self.problem:
+            info["import_error"] = self.problem
+        info["workers"] = len(self.imports)
+        return info
+
+
+def pytest_configure(config) -> None:
     _register_ascend_top_level_packages()
     _install_log_handler_guard()
+    if not os.environ.get("MAIN2MAIN_UT_LANE_REPORT"):
+        return
+    if hasattr(config, "workerinput"):
+        # Some Store tests cache the RPC base after monkeypatch teardown.
+        # The fallback must still be private to this worker.
+        root = Path(os.environ["MAIN2MAIN_UT_RPC_ROOT"])
+        rpc = root / config.workerinput["workerid"]
+        rpc.mkdir()
+        os.environ["VLLM_RPC_BASE_PATH"] = str(rpc)
+    elif config.getoption("numprocesses", default=0):
+        config._m2m_workers = _WorkerEvidence()
+        config.pluginmanager.register(config._m2m_workers)
+
 
 def pytest_collection_finish(session):
     """Capture imports in the actual pytest process, after CPU conftest setup."""
-    if not os.environ.get("MAIN2MAIN_UT_LANE_REPORT"):
+    if not os.environ.get("MAIN2MAIN_UT_LANE_REPORT") or hasattr(session.config, "_m2m_workers"):
         return
     info = session._m2m_imports = {}
     try:
@@ -112,14 +156,19 @@ def pytest_collection_finish(session):
                     version=str(vllm.__version__), override=os.getenv("VLLM_VERSION", ""))
     except Exception as exc:
         info["import_error"] = f"{type(exc).__name__}: {exc}"
+    if hasattr(session.config, "workeroutput"):
+        session.config.workeroutput["main2main_imports"] = info
 
 
 def pytest_sessionfinish(session, exitstatus):
     path = os.getenv("MAIN2MAIN_UT_LANE_REPORT")
-    if not path:
+    if not path or hasattr(session.config, "workerinput"):
         return
+    workers = getattr(session.config, "_m2m_workers", None)
+    info = workers.summary() if workers else getattr(session, "_m2m_imports", {})
+    ids = (workers.ids or []) if workers else [item.nodeid for item in session.items]
+    info["collected"] = len(ids)
     stats = session.config.pluginmanager.get_plugin("terminalreporter").stats
-    info = getattr(session, "_m2m_imports", {})
     info.update({key: len(stats.get(key, [])) for key in
                  ("passed", "failed", "skipped", "error", "deselected", "xfailed", "xpassed")})
     # The terminal summary truncates long messages. Preserve the actual exception
@@ -128,7 +177,7 @@ def pytest_sessionfinish(session, exitstatus):
         r.nodeid: str(getattr(getattr(r.longrepr, "reprcrash", None), "message", r.longrepr))
         for key in ("failed", "error") for r in stats.get(key, [])
     }
-    info["not_run"] = sorted({item.nodeid for item in session.items} -
+    info["not_run"] = sorted(set(ids) -
                              {r.nodeid for key in ("passed", "failed", "skipped", "error", "xfailed", "xpassed")
                               for r in stats.get(key, [])})
     Path(path).write_text(json.dumps(info), encoding="utf8")
