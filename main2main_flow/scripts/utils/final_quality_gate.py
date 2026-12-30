@@ -374,9 +374,9 @@ def run_final_quality_gate(
         if prior_ports:
             pre_cleanup = _free_fixed_ut_ports(
                 repo=repo, extra_ports=prior_ports, phase="gate-pre-ut")
-        initial_kw: dict = {}
-        if release_upgrade:
-            initial_kw.update(release_upgrade=True, verified_commit=verified_commit)
+        release_kw = (dict(release_upgrade=True, verified_commit=verified_commit)
+                      if release_upgrade else {})
+        initial_kw: dict = dict(release_kw)
         if confirm_on and ut_nodes:
             initial_kw["lanes_parallel"] = False
         initial = _check_ut(
@@ -391,6 +391,7 @@ def run_final_quality_gate(
             initial["port_cleanup"] = (
                 pre_cleanup + list(initial.get("port_cleanup") or []))
         if (not confirm_on or not initial.get("violations")
+                or (release_upgrade and initial.get("harness_error"))
                 or initial.get("skipped")
                 or not initial.get("lanes_parallel")):
             return initial
@@ -438,6 +439,7 @@ def run_final_quality_gate(
             node_ids=nodes,
             log_path=serial_log,
             lanes_parallel=False,
+            **release_kw,
         )
         if pre_serial_cleanup and isinstance(confirm, dict):
             confirm["port_cleanup"] = (
@@ -472,6 +474,16 @@ def run_final_quality_gate(
             return confirm
         if not remaining and not confirm.get("skipped") \
                 and not confirm.get("harness_error"):
+            if release_upgrade:
+                # Keep the full-batch coverage and the separate proof for the
+                # failed nodes rechecked on the same two versions.
+                meta["lanes"] = confirm.get("lanes", [])
+                if ({lane["lane"] for lane in meta["lanes"]} !=
+                        {lane["lane"] for lane in initial.get("lanes", [])}
+                        or any(lane.get("problem") for lane in meta["lanes"])):
+                    initial["harness_error"] = True
+                    initial["serial_confirmation"] = meta
+                    return initial
             initial["violations"] = []
             initial["failed_nodes"] = []
             initial["blocking_nodes"] = []
@@ -657,9 +669,15 @@ def failed_scope_from(gate_path: str | Path) -> dict:
     except (OSError, json.JSONDecodeError):
         return {}
     failed = [c for c in data.get("checks", []) if not c.get("passed")]
-    if data.get("release_upgrade") and any(c.get("harness_error") for c in failed):
-        return {}
-    if not failed or data.get("harness_only"):
+    if data.get("release_upgrade"):
+        # A working lane can still contain actionable failures when the
+        # other lane did not start. Require the flow's baseline comparison.
+        allowed = data.get("repair_checks")
+        if allowed is None:
+            failed = [c for c in failed if not c.get("harness_error")]
+        else:
+            failed = [c for c in failed if c["name"] in allowed]
+    if not failed or (data.get("harness_only") and not data.get("repair_nodes")):
         return {}
 
     names = [c["name"] for c in failed]

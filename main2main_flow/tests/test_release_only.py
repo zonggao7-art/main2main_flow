@@ -29,7 +29,8 @@ def repos(tmp_path, monkeypatch):
     (meta / "vllm-main-verified.commit").write_text(base)
     (meta / "vllm-release-tag.commit").write_text("v1.2.0")
     f = flow.Main2MainFlow(vllm_path=str(src), vllm_ascend_path=str(plugin), release_only=True)
-    monkeypatch.setattr(f, "_scan_interface_report", Mock(side_effect=AssertionError))
+    # Tag planning invokes the scan. Do not call the external report service.
+    monkeypatch.setattr(f, "_scan_interface_report", Mock())
     ws = tmp_path / "workspace"
     monkeypatch.setattr(flow, "WORKSPACE_DIR", ws)
     monkeypatch.setattr(run_summary, "WORKSPACE_DIR", ws)
@@ -49,6 +50,7 @@ def test_route(repos, options, expected):
     f, src, meta, base = repos
     f.run(options)
     f.process_steps.assert_called_once()
+    f._scan_interface_report.assert_called_once()
     assert f.state.target_commit == base == (meta / "vllm-main-verified.commit").read_text()
     assert f.state.release_plan["target_tag"] == expected
     assert f.state.release_plan["release_commit"] == run_git(src, "rev-parse", expected).strip()
@@ -673,7 +675,13 @@ def test_release_gate(tmp_path, monkeypatch, case):
     for tag in ("1.2.0", "1.3.0", "dev"):
         version = "9.9.9" if tag == "1.3.0" and case == "wrong_version" else tag
         args = "x" if tag == "1.2.0" else "x, factor"
-        (src / "vllm/__init__.py").write_text(f'__version__ = "{version}"\ndef process({args}): return x\n')
+        version_code = f'__version__ = "{version}"'
+        if case == "all_green" and tag == "dev":
+            # Like vLLM, this checkout needs generated, ignored version metadata.
+            (src / ".gitignore").write_text("vllm/_version.py\n")
+            (src / "vllm/_version.py").write_text('__version__ = "1.4.0.dev1"\n')
+            version_code = "from ._version import __version__"
+        (src / "vllm/__init__.py").write_text(f'{version_code}\ndef process({args}): return x\n')
         base = commit_plugin(src)
         if tag != "dev":
             run_git(src, "tag", "v" + tag)
@@ -775,7 +783,7 @@ def invoke():
     result = json.loads((workspace / flow.RELEASE_VALIDATION_FILE).read_text("utf8"))
     rounds = result["rounds"]
     if hardware:
-        assert result["main_probe"]["version"] == "dev"
+        assert result["main_probe"]["version"] == ("1.4.0.dev1" if case == "all_green" else "dev")
         assert result["release_probe"]["version"] == "1.3.0"
     if case == "repair":
         assert roles == ["adapter", "adapter-fix"]
@@ -807,3 +815,50 @@ def invoke():
         assert not patch.exists() and roles == ["adapter"] and not run_git(plugin, "status", "--porcelain")
     else:
         assert "BLOCKED" in preview and not patch.exists()
+
+
+def test_release_main_requires_the_clean_pin(repos):
+    f, src, _, base = repos
+    head = run_git(src, "rev-parse", "HEAD").strip()
+    assert not f._pinned_main_available(src, base)
+    assert f._pinned_main_available(src, head)
+    (src / "vllm").mkdir()
+    (src / "vllm/shadow.py").write_text("unexpected = True")
+    assert not f._pinned_main_available(src, head)
+
+
+@pytest.mark.parametrize("other", ["none", "static", "release"])
+def test_release_mixed_failures(tmp_path, monkeypatch, other):
+    """One broken interpreter must not hide another lane's real failure."""
+    f = flow.Main2MainFlow()
+    f.state.release_validation = {"rounds": []}
+    f._release_review = Mock(record=dict(plugin_path=str(tmp_path), plugin_commit="base",
+                                        sources={"old": {"path": "old"}},
+                                        plan={"old_tag": "v1.2.0", "old_commit": "old"}))
+    monkeypatch.setattr(f, "_working_tree_diff_sha", Mock(return_value="tree"))
+    monkeypatch.setattr(f, "_record_gate_failure", Mock())
+    for name in ("_prepare_release_worktree", "_copy_release_build", "_cleanup_release_worktree"):
+        monkeypatch.setattr(f, name, Mock())
+    node = "tests/ut/test_api.py::test_call"
+    failures = {node: "TypeError"} if other == "release" else {}
+    lanes = [dict(lane="main", problem="tool: missing imports", failures={}),
+             dict(lane="release", failures=failures)]
+    prior = dict(harness_error=True, lanes=[lanes[0], dict(lane="release", failures={})])
+    monkeypatch.setattr(flow, "check_ut", Mock(return_value=prior))
+    checks = [dict(name="ut", passed=False, harness_error=True, lanes=lanes,
+                   violations=["[main] tool", "[1.3.0] FAILED " + node])]
+    if other == "static":
+        checks.append(dict(name="vllm-imports", passed=False))
+    path = tmp_path / "quality_gate.json"
+    path.write_text(json.dumps(dict(release_upgrade=True, reduced=False, checks=checks,
+                                    failed_checks=[c["name"] for c in checks], all_passed=False,
+                                    failed_ut_nodes=list(failures), harness_only=other != "static")))
+    assert f._record_release_round(tmp_path, None, False) == (other != "none")
+    scope = flow.failed_scope_from(path)
+    if other == "release":
+        assert scope["ut_nodes"] == [node] and scope["ut_release"]
+    elif other == "static":
+        assert scope["checks"] == ["vllm-imports"]
+    else:
+        assert scope == {}
+    assert not json.loads(path.read_text())["all_passed"]

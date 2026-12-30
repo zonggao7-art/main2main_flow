@@ -461,10 +461,10 @@ def test_release_smoke_policy_is_pinned_to_allowlist():
         "::test_hang",
         "tests/e2e/pull_request/one_card/spec_decode/"
         "test_extract_hidden_states.py::test_extract_hidden_states"
-        "[dense_eager]",
+        "[dense_dummy_token_in_token_out_mrv2]",
         "tests/e2e/pull_request/one_card/spec_decode/"
         "test_extract_hidden_states.py::test_extract_hidden_states"
-        "[hybrid_dummy_eager]"]
+        "[hybrid_dummy_eager_mrv2]"]
     # The graph-mode node is the 16382 crash site (spec-decode capture).
     assert any("test_qwen3_dense_graph_mode" in c for c in cases)
     assert any("test_mtp_spec_decoding" in c for c in cases)

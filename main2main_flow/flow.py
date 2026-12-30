@@ -891,6 +891,7 @@ class Main2MainFlow:
     def __init__(self, **kwargs):
         self.state = Main2MainState(**kwargs)
         self._kickoff_ascend_ref = ""
+        self._release_main_source: Path | None = None
         self._e2e_history: E2EHistory | None = None
         self._initial_state: Main2MainState | None = None
         # Set by _final_quality_gate on failure: {kind, detail,
@@ -1334,6 +1335,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         pr_note = ""
         self._release_stack = ExitStack()
         self._release_review = None
+        self._release_main_source = None
         crash = ""
         try:
             # Do not treat a previous run's detected target or completed steps as inputs.
@@ -2579,9 +2581,22 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             raise ValueError("Plugin build outputs must stay outside the release patch")
         return len(files)
 
+    @staticmethod
+    def _pinned_main_available(source: Path, commit: str) -> bool:
+        """A build belongs to its own checkout. Never move a caller's HEAD."""
+        return (run_git(source, "rev-parse", "HEAD").strip() == commit
+                and not run_git(source, "status", "--porcelain", "--untracked-files=no")
+                and not run_git(source, "ls-files", "--others", "--exclude-standard", "--", "vllm"))
+
     def _prepare_release_tests(self) -> None:
         """Keep development imports local; the smoke runner temporarily selects the target."""
         validation = self.state.release_validation
+        # The clean analysis tree has no generated vllm/_version.py. Use the
+        # original installed checkout only for execution, and only at the pin.
+        source = self._release_main_source
+        if source and self._pinned_main_available(source, self.state.release_plan["base_commit"]):
+            self.state.vllm_path = str(source)
+            ts_print("[release] testing with the installed, pinned main checkout")
         for key, value in (("PYTHONPATH", os.pathsep.join((self.state.vllm_ascend_path, self.state.vllm_path,
                                                            os.getenv("PYTHONPATH", ""))).rstrip(os.pathsep)),
                            ("VLLM_VERSION", None), ("PYTHONDONTWRITEBYTECODE", "1")):
@@ -2614,6 +2629,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
     def _record_release_round(self, directory: Path, scope: dict | None, passed: bool) -> bool:
         """Preserve the original gate report before the next attempt replaces it."""
+        source = self._release_main_source
+        if source and str(source) == self.state.vllm_path and not self._pinned_main_available(
+                source, self.state.release_plan["base_commit"]):
+            raise RuntimeError("Pinned main checkout changed during validation")
         report = json.loads((directory / "quality_gate.json").read_text("utf8"))
         rounds = self.state.release_validation["rounds"]
         rounds.append(report)
@@ -2626,15 +2645,31 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             raise RuntimeError("Inconsistent release validation report")
         if passed and not scope and {item["lane"] for item in lanes} != {"main", "release"}:
             raise RuntimeError("Missing dual-version execution evidence")
+        other_repairs = [c["name"] for c in failed if c["name"] != "ut" and not c.get("harness_error")]
+
+        def defer_ut(reason, detail):
+            # A reduced round never authorizes submission. After repairing
+            # independent checks we must still re-run the full two-lane gate.
+            report["classification"] = reason
+            report["repair_nodes"] = []
+            report["repair_checks"] = other_repairs
+            (directory / "quality_gate.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+            if other_repairs:
+                return True
+            self._record_gate_failure("static", detail, failed_checks=report["failed_checks"],
+                                      failed_ut_nodes=report["failed_ut_nodes"], gate_dir=directory)
+            return False
+
+        nodes = report["failed_ut_nodes"]
         if any(c.get("harness_error") for c in failed):
             report["classification"] = "environment or tool"
             report["causes"] = sorted({item["problem"].split(":")[0] for item in lanes if item.get("problem")}
                                       or {"not run" if any(c.get("skipped") for c in failed) else "tool"})
             details = [item["problem"] for item in lanes if item.get("problem")]
-            self._record_gate_failure("static", "; ".join(details) or "Required check unavailable",
-                                      failed_checks=report["failed_checks"], gate_dir=directory)
-            return False
-        nodes = report["failed_ut_nodes"]
+            lanes = [lane for lane in lanes if not lane.get("problem")]
+            nodes = sorted({node for lane in lanes for node in lane.get("failures", {})})
+            if not nodes:
+                return defer_ut("environment or tool", "; ".join(details) or "Required check unavailable")
         if passed or not nodes:
             return True
 
@@ -2652,23 +2687,24 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         finally:
             self._cleanup_release_worktree(base, repo)
         report["baseline"] = prior
-        if prior.get("harness_error") or prior.get("skipped") or not prior.get("lanes"):
-            report["classification"] = "baseline unavailable"
-            self._record_gate_failure("static", "Cannot establish original failures", gate_dir=directory)
-            return False
-        original = {(item["lane"], node, line) for item in prior["lanes"] for node, line in item["failures"].items()}
+        usable = [item for item in prior.get("lanes", []) if not item.get("problem")]
+        comparable = {item["lane"] for item in usable}
+        if (prior.get("skipped") or not usable or
+                (prior.get("harness_error") and not any(item.get("problem") for item in prior["lanes"]))):
+            return defer_ut("baseline unavailable", "Cannot establish original failures")
+        original = {(item["lane"], node, line) for item in usable for node, line in item["failures"].items()}
         failures = [dict(lane=lane["lane"], node=node,
                          origin="pre-existing" if (lane["lane"], node, message) in original else "new")
-                    for lane in lanes for node, message in lane["failures"].items()]
+                    for lane in lanes if lane["lane"] in comparable for node, message in lane["failures"].items()]
         report["failures"] = failures
+        if not failures:
+            return defer_ut("baseline unavailable", "Cannot establish original failures")
         new = sorted({item["node"] for item in failures if item["origin"] == "new"})
         if not new:
-            report["classification"] = "pre-existing"
-            self._record_gate_failure("static", "Failure reproduced before adaptation",
-                                      failed_ut_nodes=nodes, gate_dir=directory)
-            return False
+            return defer_ut("pre-existing", "Failure reproduced before adaptation")
         report["classification"] = "mixed" if any(f["origin"] != "new" for f in failures) else "new failure"
         report["repair_nodes"] = new
+        report["repair_checks"] = [*other_repairs, "ut"]
         (directory / "quality_gate.json").write_text(json.dumps(report, indent=2), encoding="utf8")
         return True
 
@@ -2718,6 +2754,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         if validation:
             self._release_review.verify_review()
             self._prepare_release_tests()
+            vllm_path = self.state.vllm_path
 
         try:
             (gate_dir / GATE_STATUS_FILE).unlink(missing_ok=True)
@@ -3993,7 +4030,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             "commits_path": "",
             "ascend_path": self.state.vllm_ascend_path,
             "release_tag": self.state.release_tag,
-            "vllm_path": self.state.vllm_path,
+            "vllm_path": (self._release_review.record["sources"]["main"]["path"]
+                          if validation else self.state.vllm_path),
             "release_vllm_path": self.state.vllm_release_path or "",
             "role": role,
             "error_logs": json.dumps(error_logs, ensure_ascii=False),
@@ -4375,6 +4413,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         plan = self.state.release_plan
         plugin = Path(self.state.vllm_ascend_path).resolve()
         upstream = Path(self.state.vllm_path).resolve()
+        self._release_main_source = upstream
         report = step_dir / RELEASE_INVENTORY_FILE
         record = dict(plan=plan, plugin_path=str(plugin), sources={}, status="failed")
         try:
@@ -4894,7 +4933,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 # 4 full pre_ci rounds for nothing.
                 failed_checks = [c for c in check_result.get("checks", [])
                                  if not c["passed"]]
-                if release and any(c.get("harness_error") or c.get("name") == "torch_import_health"
+                if release and failed_checks and all(c.get("harness_error") or c.get("name") == "torch_import_health"
                                    for c in failed_checks):
                     self.state.release_validation = dict(status="blocked", plan=release, rounds=[],
                                                          hardware="not run", e2e="not run", smoke="not run",
