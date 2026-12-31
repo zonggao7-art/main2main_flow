@@ -177,7 +177,13 @@ def _lookup_time(test: str, times: dict[str, int]) -> int:
 
 
 _DEVICE_OVERRIDE_PATTERNS = re.compile(
-    r"RemoteEPDServer|RemotePDServer|ASCEND_RT_VISIBLE_DEVICES\s*="
+    r"RemoteEPDServer|RemotePDServer|ASCEND_RT_VISIBLE_DEVICES\s*=(?!=)"
+    # patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3"})
+    # and os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "0,1".
+    r"""|["']ASCEND_RT_VISIBLE_DEVICES["']\s*(?::|\]\s*=)\s*["']0\b"""
+)
+_FIXED_MASTER_PORT = re.compile(
+    r"""(?:["']MASTER_PORT["']\s*(?::|\]\s*=)|\bMASTER_PORT\s*=)\s*["'](\d+)["']"""
 )
 
 
@@ -198,9 +204,10 @@ def _read_text_capped(path: Path, limit: int = _LOG_READ_CAP) -> str:
         return f.read().decode("utf-8", errors="replace")
 
 
-def _detect_device_overriders(test_files: list[str],
-                              ascend_path: Path) -> set[str]:
-    """Tests whose child processes hardcode physical devices.
+def _suite_constraints(
+    test_files: list[str], ascend_path: Path,
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Find hardcoded devices and shared rendezvous ports in the test sources.
 
     RemoteEPDServer/RemotePDServer (tests/e2e/conftest.py) override
     ASCEND_RT_VISIBLE_DEVICES to "0"/"1" when spawning their vllm servers,
@@ -211,6 +218,7 @@ def _detect_device_overriders(test_files: list[str],
     (they all fight over the same 0..N-1 range).
     """
     overriders: set[str] = set()
+    ports: dict[str, set[str]] = {}
     for t in test_files:
         rel = t.split("::")[0]
         path = ascend_path / rel
@@ -220,7 +228,10 @@ def _detect_device_overriders(test_files: list[str],
             continue
         if _DEVICE_OVERRIDE_PATTERNS.search(src):
             overriders.add(t)
-    return overriders
+        fixed = set(_FIXED_MASTER_PORT.findall(src)) - {"0"}
+        if fixed:
+            ports[t] = fixed
+    return overriders, ports
 
 
 def _test_file_key(test: str) -> str:
@@ -239,7 +250,8 @@ def _schedule_rounds(tests: list[str], total_cards: int,
                      estimated_times: dict[str, int] | None = None,
                      device_overriders: set[str] | None = None,
                      pair_aligned: bool = False,
-                     preserve_order: bool = False) -> list[list[str]]:
+                     preserve_order: bool = False,
+                     fixed_ports: dict[str, set[str]] | None = None) -> list[list[str]]:
     # Sort by card count descending, then estimated time descending (longest
     # first — a greedy bin-packing heuristic that shortens makespan).
     # preserve_order skips that re-sort: the caller's order is scheduling
@@ -254,10 +266,10 @@ def _schedule_rounds(tests: list[str], total_cards: int,
                                                 -_lookup_time(t, times), t))
     rounds: list[list[str]] = []
     usage: list[int] = []
-    round_files: list[set[str]] = []
+    round_resources: list[set[str]] = []
     for t in ordered:
         need = _test_cards(t)
-        file_key = _test_file_key(t)
+        resources = {_test_file_key(t), *(fixed_ports or {}).get(t, ())}
         # Dual-die pair alignment: a test starting on an odd die would split
         # a card's pair, so after an odd-need test the next one jumps to the
         # next pair — an odd-need test effectively consumes one extra slot
@@ -273,18 +285,18 @@ def _schedule_rounds(tests: list[str], total_cards: int,
             # matches its hardcoded range; other tests fill the cards after.
             rounds.append([t])
             usage.append(cost)
-            round_files.append({file_key})
+            round_resources.append(resources)
             continue
         for i in range(len(rounds)):
-            if usage[i] + cost <= total_cards and file_key not in round_files[i]:
+            if usage[i] + cost <= total_cards and resources.isdisjoint(round_resources[i]):
                 rounds[i].append(t)
                 usage[i] += cost
-                round_files[i].add(file_key)
+                round_resources[i].update(resources)
                 break
         else:
             rounds.append([t])
             usage.append(cost)
-            round_files.append({file_key})
+            round_resources.append(resources)
     return rounds
 
 
@@ -324,6 +336,7 @@ def _pair_complete_pool(phy_ids: list[int]) -> tuple[list[int], list[int]]:
 def _apply_device_constraints(
     test_files: list[str], capacity: int, pool_start: int,
     overriders: set[str] | None = None,
+    pool: list[int] | None = None,
 ) -> tuple[list[str], list[dict]]:
     """Drop tests the usable device pool cannot host.
 
@@ -348,6 +361,10 @@ def _apply_device_constraints(
             skipped.append({"test": t, "cards": need,
                             "reason": f"hardcodes physical devices 0..{need - 1} "
                                       f"but usable pool starts at {pool_start}"})
+        elif t in overriders and pool is not None and pool[:need] != list(range(need)):
+            skipped.append({"test": t, "cards": need,
+                            "reason": f"hardcodes physical devices 0..{need - 1} "
+                                      f"but usable pool is {pool}"})
         else:
             runnable.append(t)
     return runnable, skipped
@@ -431,8 +448,13 @@ class _RollingAllocator:
                 return window
         return None
 
-    def release(self, window: list[int]) -> None:
+    def release(self, window: list[int], *, completed: str | None = None) -> None:
         self._free.update(window)
+        if completed is not None and completed in self.overriders:
+            self.overriders.remove(completed)
+            # A fixed-device suite may have reserved the entire runner.
+            if not self.overriders:
+                self._reserved.clear()
 
     def busy_cards(self) -> int:
         return len(self.pool) - len(self._free)
@@ -476,6 +498,7 @@ def _execute_rolling(
     pair_aligned: bool,
     preserve_order: bool,
     launch: Callable[[str, list[int]], dict],
+    fixed_ports: dict[str, set[str]] | None = None,
 ) -> tuple[list[dict], list[dict], int]:
     """Dispatch suites as devices free up; no round barriers.
 
@@ -489,6 +512,7 @@ def _execute_rolling(
     rounds loop).  Returns ``(results, launch_records, peak_concurrent_cards)``
     with results in completion order.
     """
+    overriders = overriders.intersection(tests)
     allocator = _RollingAllocator(pool, pair_aligned=pair_aligned,
                                   overriders=overriders)
     pending = _rolling_priority(tests, est_times, preserve_order)
@@ -500,16 +524,16 @@ def _execute_rolling(
     with concurrent.futures.ThreadPoolExecutor(
             max_workers=max(1, capacity)) as executor:
         running: dict[concurrent.futures.Future, tuple[str, list[int]]] = {}
-        # Same-file node entries share hardcoded ports (reduced fix rounds
-        # split siblings into separate suites); serialize them.
-        running_files: dict[str, int] = {}
+        # Different files can also bind the same fixed distributed port.
+        resources = {t: {_test_file_key(t), *(fixed_ports or {}).get(t, ())}
+                     for t in tests}
+        busy: set[str] = set()
         while pending or running:
             # Launch every pending suite that fits, best-priority first;
             # one allocation changes the free set, so rescan from the top.
             while True:
                 for test in list(pending):
-                    file_key = _test_file_key(test)
-                    if running_files.get(file_key, 0) > 0:
+                    if not busy.isdisjoint(resources[test]):
                         continue
                     devices = allocator.allocate(test)
                     if devices is None:
@@ -518,7 +542,7 @@ def _execute_rolling(
                     launch_no += 1
                     fut = executor.submit(launch, test, devices)
                     running[fut] = (test, devices)
-                    running_files[file_key] = running_files.get(file_key, 0) + 1
+                    busy.update(resources[test])
                     launches.append({
                         "launch": launch_no, "test": test,
                         "devices": list(devices),
@@ -540,13 +564,8 @@ def _execute_rolling(
                 list(running), return_when=concurrent.futures.FIRST_COMPLETED)
             for fut in done:
                 test, devices = running.pop(fut)
-                allocator.release(devices)
-                file_key = _test_file_key(test)
-                remaining = running_files.get(file_key, 0) - 1
-                if remaining > 0:
-                    running_files[file_key] = remaining
-                else:
-                    running_files.pop(file_key, None)
+                allocator.release(devices, completed=test)
+                busy.difference_update(resources[test])
                 results.append(fut.result())
                 _print_suite_result(results[-1])
     return results, launches, peak_cards
@@ -1913,12 +1932,12 @@ def run_tests(
         total_est = sum(_lookup_time(t, est_times) for t in test_files)
         ts_print(f"Estimated test durations loaded ({len(est_times)} entries, "
               f"total: {total_est // 60} min for {len(test_files)} tests)")
-    overriders = _detect_device_overriders(test_files, ascend_path)
+    overriders, fixed_ports = _suite_constraints(test_files, ascend_path)
     if overriders:
         ts_print(f"Device-overriding tests (own physical 0..N-1, exclusive "
                  f"window): {sorted(overriders)}", flush=True)
     test_files, device_skipped = _apply_device_constraints(
-        test_files, capacity, usable_pool[0], overriders)
+        test_files, capacity, usable_pool[0], overriders, pool=usable_pool)
     for s in device_skipped:
         ts_print(f"  [skip] {s['test']}: {s['reason']}", flush=True)
     if not test_files:
@@ -1941,7 +1960,8 @@ def run_tests(
     else:
         rounds = [[t] for t in test_files] if sequential else _schedule_rounds(
             test_files, capacity, est_times, device_overriders=overriders,
-            pair_aligned=pair_aligned, preserve_order=preserve_order)
+            pair_aligned=pair_aligned, preserve_order=preserve_order,
+            fixed_ports=fixed_ports)
         if pair_aligned:
             ts_print(f"  Dual-die pairing: enforcing pair-aligned device assignment "
                      f"(usable pool {usable_pool})", flush=True)
@@ -2000,7 +2020,7 @@ def run_tests(
                 test_files, capacity=capacity, pool=usable_pool,
                 est_times=est_times, overriders=overriders,
                 pair_aligned=pair_aligned, preserve_order=preserve_order,
-                launch=_launch)
+                launch=_launch, fixed_ports=fixed_ports)
         else:
             for round_idx, rnd in enumerate(device_rounds, start=1):
                 round_t0 = time.monotonic()

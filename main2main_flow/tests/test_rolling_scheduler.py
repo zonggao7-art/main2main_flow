@@ -4,12 +4,13 @@ from __future__ import annotations
 import threading
 import time
 
-import pytest
-
 from main2main_flow.scripts.utils.run_tests import (
     _RollingAllocator,
+    _apply_device_constraints,
     _execute_rolling,
     _rolling_priority,
+    _schedule_rounds,
+    _suite_constraints,
 )
 
 _POOL16 = list(range(16))
@@ -153,7 +154,7 @@ def test_every_suite_runs_exactly_once_and_cards_respected():
         tests, capacity=16, pool=_POOL16, est_times={}, overriders=set(),
         pair_aligned=False, preserve_order=False, launch=fake)
     assert sorted(r["test"] for r in results) == sorted(tests)
-    assert [l["launch"] for l in launches] == list(range(1, len(tests) + 1))
+    assert [item["launch"] for item in launches] == list(range(1, len(tests) + 1))
     assert peak == fake.peak <= 16
 
 
@@ -197,6 +198,43 @@ def test_two_overriders_serialize():
     no_overlap = (fake.finished[overrider_a] <= fake.started[overrider_b]
                   or fake.finished[overrider_b] <= fake.started[overrider_a])
     assert no_overlap
+
+
+def test_patched_devices_are_reserved_and_then_released(tmp_path):
+    a, b, ordinary = _t(4), _t(4, 1), _t(4, 2)
+    (tmp_path / a).parent.mkdir(parents=True)
+    (tmp_path / a).write_text('@patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3"})')
+    (tmp_path / b).write_text("os.environ['ASCEND_RT_VISIBLE_DEVICES'] = '0,1,2,3'")
+    (tmp_path / ordinary).write_text("ids = os.environ['ASCEND_RT_VISIBLE_DEVICES']")
+    tests = [ordinary, a, b]
+    fixed, ports = _suite_constraints(tests, tmp_path)
+    assert fixed == {a, b} and not ports
+    runnable, skipped = _apply_device_constraints(tests, 4, 0, fixed, pool=[0, 1, 4, 5])
+    assert runnable == [ordinary] and len(skipped) == 2
+    fake = _FakeSuite(tests)
+    _execute_rolling(tests, capacity=4, pool=list(range(4)), est_times={},
+                     overriders=fixed, pair_aligned=True, preserve_order=True, launch=fake)
+    assert list(fake.started) == [a, b, ordinary]
+    assert all(devices == [0, 1, 2, 3] for devices in fake.devices.values())
+
+
+def test_fixed_master_port_serializes_across_files(tmp_path):
+    a, b, other = _t(1), _t(1, 1), _t(1, 2)
+    (tmp_path / a).parent.mkdir(parents=True)
+    (tmp_path / a).write_text('update_environment_variables({"MASTER_PORT": "12345"})')
+    (tmp_path / b).write_text("os.environ['MASTER_PORT'] = '12345'")
+    (tmp_path / other).write_text('os.environ["MASTER_PORT"] = "12346"')
+    tests = [a + "::test_a", b, other]
+    fixed, ports = _suite_constraints(tests, tmp_path)
+    assert _schedule_rounds(tests, 4, preserve_order=True, fixed_ports=ports) == [
+        [tests[0], other], [b]]
+    barrier = threading.Barrier(2)
+    fake = _FakeSuite(tests, barriers={tests[0]: barrier, other: barrier})
+    _execute_rolling(tests, capacity=4, pool=list(range(4)), est_times={},
+                     overriders=fixed, pair_aligned=False, preserve_order=True,
+                     launch=fake, fixed_ports=ports)
+    assert fake.met == {tests[0], other}
+    assert fake.finished[tests[0]] <= fake.started[b]
 
 
 def test_same_file_node_entries_serialize():
