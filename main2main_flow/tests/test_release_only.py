@@ -920,3 +920,98 @@ def test_tag_ut_missing_worker_evidence_blocks():
     lane = _validate_lane(dict(imports=dict(version="1.3.0", workers=7, plugin_file="a", vllm_file="b"),
                                vllm_version="1.3.0", shard=0, exit=0, targets=["test.py"]))
     assert lane["problem"] == "tool: incomplete xdist worker evidence"
+
+
+def test_tag_imports_use_real_statements_and_active_checkout(tmp_path, monkeypatch):
+    from main2main_flow.scripts.utils import pre_ci_check as pc
+
+    main, tag = tmp_path / "main", tmp_path / "tag"
+    for root in (main, tag):
+        pkg = root / "vllm/pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("X = 1")
+        (pkg / "sub.py").touch()
+    (main / "vllm/current.py").write_text("new = 1")
+    (tag / "vllm/old.py").write_text("old = 1")
+    src = tmp_path / "vllm_ascend/a.py"
+    src.parent.mkdir()
+    src.write_text('''"""
+from vllm.missing_documentation import example
+"""
+from vllm.pkg import sub as loader, X as renamed  # noqa: E402
+if TYPE_CHECKING or not vllm_version_is("1.3.0"):
+    from vllm.current import new
+else:
+    from vllm.old import old
+if vllm_version_is("1.3.0"):
+    from vllm.old import old
+''')
+    monkeypatch.setattr(pc, "_get_added_lines", lambda repo: [
+        {"file": "vllm_ascend/a.py", "line_no": str(i)} for i in range(1, 20)])
+
+    def check():
+        return pc._check_tag_imports(tmp_path, main, tag, "1.3.0")["violations"]
+
+    assert not check()
+    src.write_text(src.read_text() + "from vllm.pkg import (\n    typo as X,\n)\nfrom vllm.old import old\n")
+    problems = check()
+    assert len(problems) == 3
+    assert sum("symbol 'typo'" in x for x in problems) == 2
+    assert any("main vllm.old: module not found" in x for x in problems)
+    (tag / "vllm/old.py").unlink()
+    assert any("release vllm.old: module not found" in x for x in check())
+    src.write_text("if :\n from vllm.foo import x")
+    assert check()
+
+
+def test_tag_mypy_separates_targets_and_keeps_failures(tmp_path, monkeypatch):
+    from main2main_flow.scripts.utils import pre_ci_check as pc
+
+    for target in ("vllm_ascend", "examples", "tests"):
+        (tmp_path / target).mkdir()
+    run = pc._check_mypy
+    calls = []
+
+    def one(repo, path, release, **opts):
+        assert opts["tag_lint"] and opts["fresh_cache"]
+        assert opts["release_tag"] == "1.3.0" and release == "tag"
+        calls.append(opts["targets"])
+        return dict(detail="ok", violations=["wrong type"] if opts["targets"] == ("tests",) else [])
+
+    monkeypatch.setattr(pc, "_check_mypy", one)
+    result = run(tmp_path, "main", "tag", release_tag="1.3.0", tag_lint=True)
+    assert calls == [("vllm_ascend",), ("examples",), ("tests",)]
+    assert result["violations"] == ["wrong type"]
+    monkeypatch.setattr(pc.shutil, "which", lambda _: "mypy")
+    monkeypatch.setattr(pc, "_lint_numpy_spec", lambda: "==1.26.4")
+    monkeypatch.setattr(pc, "_ensure_mypy_venv", lambda *a, **kw: (None, ""))
+    failed = run(tmp_path, "main", "tag", targets=("tests",), tag_lint=True)
+    assert failed["harness_error"] and "msgspec==0.22.0" in failed["violations"][0]
+
+
+def test_tag_pythonpath_does_not_expose_upstream_tools(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from contextlib import ExitStack
+    from main2main_flow.scripts.utils.utils import tag_test_pythonpath
+
+    plugin = tmp_path / "ascend"
+    (plugin / "tools").mkdir(parents=True)
+    (plugin / "tools/send_mm_request.py").write_text("origin = 'ascend'")
+    for name in ("main", "tag"):
+        root = tmp_path / name
+        (root / "tools").mkdir(parents=True)
+        (root / "tools/__init__.py").touch()
+        (root / "vllm").mkdir()
+        (root / "vllm/__init__.py").write_text(f"origin = {name!r}")
+    with ExitStack() as stack:
+        path = str(tmp_path / "main")
+        for name in ("main", "tag"):
+            path = tag_test_pythonpath(stack, plugin, tmp_path / name, path)
+            code = "import vllm, tools.send_mm_request as mm; print(vllm.origin, mm.origin)"
+            result = subprocess.check_output([sys.executable, "-B", "-S", "-c", code],
+                                             cwd=tmp_path, env={**os.environ, "PYTHONPATH": path}, text=True)
+            assert result.strip() == name + " ascend"
+        view = Path(path.split(os.pathsep)[1])
+    assert not view.exists() and (tmp_path / "tag/vllm/__init__.py").is_file()

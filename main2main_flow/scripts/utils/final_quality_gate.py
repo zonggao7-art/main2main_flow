@@ -40,6 +40,7 @@ from main2main_flow.scripts.utils.pre_ci_check import (
     _check_broken_imports,
     _check_format,
     _check_mypy,
+    _check_tag_imports,
     _check_ut,
     _ensure_mypy_venv,
     _full_import_scan_enabled,
@@ -143,7 +144,8 @@ def _not_run(name: str) -> dict:
 
 
 def _check_vllm_imports(repo: Path, vllm_path: str | Path,
-                        vllm_release_path: str | Path | None) -> dict:
+                        vllm_release_path: str | Path | None, *,
+                        tag_target: str | None = None) -> dict:
     """Module-existence audit of every ``from vllm.X`` under ``vllm_ascend/``.
 
     The per-step broken-import check only looks at ADDED lines, so an
@@ -156,6 +158,8 @@ def _check_vllm_imports(repo: Path, vllm_path: str | Path,
     seconds of file I/O, so the gate always runs it; the kickoff base-tree
     snapshot (``base_broken_imports.json``) exempts pre-existing violations.
     """
+    if tag_target is not None:
+        return _check_tag_imports(repo, vllm_path, vllm_release_path, tag_target)
     if not (Path(vllm_path) / "vllm").is_dir():
         return {"violations": [], "skipped": True,
                 "detail": f"no vllm source at {vllm_path} — import scan skipped"}
@@ -307,6 +311,7 @@ def run_final_quality_gate(
             fresh_cache=fresh_mypy,
             python_versions=mypy_versions,
             release_tag=release_tag,
+            **({"tag_lint": True} if release_upgrade else {}),
         )
 
     def _run_test_imports() -> dict:
@@ -327,13 +332,15 @@ def run_final_quality_gate(
             filter_sigs=_VLLM_MISSING_MODULE_SIGS,
             python_versions=("3.10",),
             release_tag=release_tag,
+            **({"tag_lint": True} if release_upgrade else {}),
         )
 
     def _run_imports_scan() -> dict:
         # Whole-tree vllm import existence: always runs (file I/O only) — a
         # reduced scope must not be able to skip the check that catches an
         # upstream module deletion on an unchanged ascend file.
-        return _check_vllm_imports(repo, vllm_path, vllm_release_path)
+        return _check_vllm_imports(repo, vllm_path, vllm_release_path,
+                                   **({"tag_target": release_tag} if release_upgrade else {}))
 
     def _run_security_shapes() -> dict:
         # Always runs, even in a reduced round (like vllm-imports): it is
@@ -522,7 +529,8 @@ def run_final_quality_gate(
              ("ut", _run_ut))
     _results: dict[str, dict] = {}
     if _statics_parallel_enabled():
-        _warm_mypy_venv(run_mypy or run_imports)
+        if not release_upgrade:
+            _warm_mypy_venv(run_mypy or run_imports)
         with ThreadPoolExecutor(max_workers=len(_jobs)) as pool:
             futures = [(name, pool.submit(fn)) for name, fn in _jobs]
             for name, fut in futures:

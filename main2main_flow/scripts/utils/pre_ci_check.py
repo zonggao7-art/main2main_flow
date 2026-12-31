@@ -483,6 +483,16 @@ def _mypy_base_dir() -> Path:
 
 
 _MYPY_VENV_LOCK = threading.Lock()
+# The PR lint job pins this independently of the NPU runtime. 0.23.0
+# changes the inferred type of msgpack.decode (PR #26556).
+_TAG_LINT_MSGSPEC = "0.22.0"
+
+
+def _tag_msgspec_ready(python: Path) -> bool:
+    probe = subprocess.run(
+        [str(python), "-c", "from importlib.metadata import version; print(version('msgspec'))"],
+        capture_output=True, text=True, timeout=30)
+    return probe.returncode == 0 and probe.stdout.strip() == _TAG_LINT_MSGSPEC
 
 # CI's lint image (Dockerfile.lint + ascendai/python:3.12) resolves numpy
 # 1.26.4.  Current triton-ascend nightly wheels (e.g. 3.6.0+dev20261215)
@@ -519,7 +529,7 @@ def _lint_numpy_spec() -> str:
     return triton_spec
 
 
-def _ensure_mypy_venv(target_numpy_spec: str) -> tuple[Path | None, str]:
+def _ensure_mypy_venv(target_numpy_spec: str, *, tag_lint: bool = False) -> tuple[Path | None, str]:
     """Create-or-reuse the persistent lint venv, serialized across threads.
 
     The gate runs its two mypy passes concurrently (main + tests/examples),
@@ -528,11 +538,11 @@ def _ensure_mypy_venv(target_numpy_spec: str) -> tuple[Path | None, str]:
     would lint against a half-built venv.
     """
     with _MYPY_VENV_LOCK:
-        return _ensure_mypy_venv_unlocked(target_numpy_spec)
+        return _ensure_mypy_venv_unlocked(target_numpy_spec, tag_lint=tag_lint)
 
 
 def _ensure_mypy_venv_unlocked(
-        target_numpy_spec: str) -> tuple[Path | None, str]:
+        target_numpy_spec: str, *, tag_lint: bool = False) -> tuple[Path | None, str]:
     """Create-or-reuse the persistent lint venv; return (venv_dir, venv_python).
 
     Mirrors ut_check's _ensure_ut_venv: the venv lives across pre_ci
@@ -546,7 +556,11 @@ def _ensure_mypy_venv_unlocked(
     to the system mypy (returns (None, "")).
     """
     venv_dir = _mypy_base_dir()
+    if tag_lint:
+        venv_dir = venv_dir / "tag-lint"
     venv_python = venv_dir / "bin" / "python"
+    if tag_lint and os.name == "nt":
+        venv_python = venv_dir / "Scripts" / "python.exe"
     if venv_python.exists():
         reason = ""
         try:
@@ -565,6 +579,8 @@ def _ensure_mypy_venv_unlocked(
             if _numpy_drifted(target_numpy_spec, installed):
                 reason = (f"installed numpy {installed or 'MISSING'} "
                           f"violates numpy{target_numpy_spec}")
+        if not reason and tag_lint and not _tag_msgspec_ready(venv_python):
+            reason = f"lint requires msgspec=={_TAG_LINT_MSGSPEC}"
         if reason:
             ts_print(f"[pre_ci] mypy: persistent venv {reason} — recreating")
             shutil.rmtree(venv_dir, ignore_errors=True)
@@ -616,6 +632,12 @@ def _ensure_mypy_venv_unlocked(
                          f"violates numpy{target_numpy_spec} — falling "
                          "back to system mypy")
                 shutil.rmtree(venv_dir, ignore_errors=True)
+                return None, ""
+        if tag_lint:
+            result = pip_install_with_fallback(
+                venv_python, ["--ignore-installed", "--no-deps", f"msgspec=={_TAG_LINT_MSGSPEC}"])
+            if result.returncode or not _tag_msgspec_ready(venv_python):
+                ts_print(f"[pre_ci] mypy: could not pin msgspec=={_TAG_LINT_MSGSPEC}")
                 return None, ""
         (venv_dir / _MYPY_VENV_MARKER).write_text(
             json.dumps({"numpy_spec": target_numpy_spec}),
@@ -746,7 +768,7 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 filter_sigs: tuple[str, ...] | None = None,
                 python_versions: tuple[str, ...] | None = None,
                 apply_baseline: bool = True,
-                release_tag: str = "") -> dict:
+                release_tag: str = "", tag_lint: bool = False) -> dict:
     """Run mypy with the same core command and environment as vllm-ascend's CI.
 
     Mirrors the CI pre-commit job's "Run mypy" step: for each python version
@@ -791,15 +813,35 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     added-line filtering.  CI mypy is the source of truth; if it fails,
     the adaptation must be fixed.
     """
+    if tag_lint and targets is None:
+        # tools/mypy.sh checks each directory in its own process. With
+        # --follow-imports skip, mixing test mocks and real types changes inference.
+        parts = {}
+        for target in ("vllm_ascend", "examples", "tests"):
+            if target == "examples" and not (repo / target).is_dir():
+                continue
+            part = _check_mypy(
+                repo, vllm_path, vllm_release_path, targets=(target,), fresh_cache=True,
+                python_versions=python_versions, release_tag=release_tag, tag_lint=True,
+                apply_baseline=apply_baseline)
+            parts[target] = part
+            if part.get("harness_error"):
+                break
+        return {"violations": [line for p in parts.values() for line in p["violations"]],
+                "detail": " / ".join(f"{k}: {p['detail']}" for k, p in parts.items()),
+                "harness_error": any(p.get("harness_error") for p in parts.values())}
     mypy = shutil.which("mypy")
     if not mypy:
+        if tag_lint:
+            return {"violations": ["mypy not installed"], "detail": "mypy not installed",
+                    "harness_error": True}
         return {"violations": [], "detail": "mypy not installed", "skipped": True}
 
     base_env = os.environ.copy()
     if vllm_path:
         vllm_abs = str(Path(vllm_path).resolve())
         existing = base_env.get("PYTHONPATH", "")
-        base_env["PYTHONPATH"] = f"{vllm_abs}:{existing}" if existing else vllm_abs
+        base_env["PYTHONPATH"] = os.pathsep.join(filter(None, (vllm_abs, existing)))
         ts_print(f"\n[pre_ci] mypy: PYTHONPATH includes vllm source: {vllm_abs}")
 
     # CI's lint image runs mypy in a clean environment: no vllm package
@@ -831,7 +873,15 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     # Persistent lint venv (created once, reused across attempts and steps).
     mypy_cmd = [mypy]  # default: use system mypy
     venv_python = ""
-    if vllm_path and target_numpy_spec:
+    if tag_lint:
+        try:
+            _, venv_python = _ensure_mypy_venv(target_numpy_spec, tag_lint=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            ts_print(f"[pre_ci] lint environment setup failed: {exc}")
+        if not venv_python:
+            reason = f"Tag lint environment unavailable (numpy{target_numpy_spec}, msgspec=={_TAG_LINT_MSGSPEC})"
+            return {"violations": [reason], "detail": reason, "harness_error": True}
+    elif vllm_path and target_numpy_spec:
         _, venv_python = _ensure_mypy_venv(target_numpy_spec)
     if venv_python:
         # Re-report the actual numpy: _ensure_mypy_venv already probed it
@@ -960,11 +1010,8 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
         # Replace (not append) the vllm source in PYTHONPATH so mypy
         # resolves symbols against the release tree only.
         existing = base_env.get("PYTHONPATH", "")
-        if vllm_path:
-            vllm_abs = str(Path(vllm_path).resolve())
-            existing = existing.replace(vllm_abs, "").strip(":")
-        release_env["PYTHONPATH"] = (f"{release_abs}:{existing}"
-                                     if existing else release_abs)
+        paths = [p for p in existing.split(os.pathsep) if p and (not vllm_path or p != vllm_abs)]
+        release_env["PYTHONPATH"] = os.pathsep.join([release_abs, *paths])
         release_label = f"release({Path(vllm_release_path).name})"
         release_env, release_incremental = _cache_env(
             release_env, vllm_release_path, release_label)
@@ -1413,7 +1460,7 @@ def _is_version_guard_call(node: ast.AST, release_tag: str) -> bool:
     return not release_tag or arg.value == release_tag
 
 
-def _version_guard_ranges(source: str,
+def _version_guard_ranges(source: str | ast.Module,
                           release_tag: str) -> list[tuple[int, int, str]]:
     """Line intervals for branches of ``if vllm_version_is(...)`` blocks.
 
@@ -1425,7 +1472,7 @@ def _version_guard_ranges(source: str,
     vice versa for the release tree.
     """
     try:
-        tree = ast.parse(source)
+        tree = source if isinstance(source, ast.Module) else ast.parse(source)
     except (SyntaxError, ValueError):
         return []
     ranges: list[tuple[int, int, str]] = []
@@ -1442,6 +1489,12 @@ def _version_guard_ranges(source: str,
         def visit_If(self, node: ast.If) -> None:
             kind: str | None = None
             test = node.test
+            # Runtime TYPE_CHECKING is false. Ascend also uses
+            # "if TYPE_CHECKING or not vllm_version_is(...): ... else: ...".
+            if (isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or)
+                    and len(test.values) == 2 and isinstance(test.values[0], ast.Name)
+                    and test.values[0].id == "TYPE_CHECKING"):
+                test = test.values[1]
             if _is_version_guard_call(test, release_tag):
                 kind = "release"
             elif (isinstance(test, ast.UnaryOp)
@@ -1566,6 +1619,74 @@ def _all_vllm_import_lines(repo: Path) -> list[dict[str, str]]:
                 entries.append({"file": rel, "line_no": str(lineno),
                                 "text": raw, "scan_only": "1"})
     return entries
+
+
+def _check_tag_imports(repo: Path, main: str | Path, release: str | Path | None, tag: str) -> dict:
+    try:
+        if not tag or not release or not all((Path(p) / "vllm").is_dir() for p in (main, release)):
+            raise ValueError("missing target tag or vllm source")
+        return _scan_tag_imports(repo, Path(main), Path(release), tag)
+    except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as exc:
+        reason = f"Tag import scan failed: {exc}"
+        return {"violations": [reason], "detail": reason,
+                "harness_error": not isinstance(exc, SyntaxError)}
+
+
+def _scan_tag_imports(repo: Path, main: Path, release: Path, tag: str) -> dict:
+    """Check the active tree for each real import. Audit symbols on the diff."""
+    from functools import cache
+
+    added: dict[str, set[int]] = {}
+    for entry in _get_added_lines(repo):
+        if entry["file"].endswith(".py"):
+            added.setdefault(entry["file"], set()).add(int(entry["line_no"]))
+    files = set(added)
+    files.update(path.relative_to(repo).as_posix()
+                 for path in (repo / "vllm_ascend").rglob("*.py"))
+    errors = []
+
+    @cache
+    def module(path: Path) -> Path | None:
+        for candidate in (path.with_suffix(".py"), path / "__init__.py"):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    bindings = cache(_module_binding_names)
+    for name in sorted(files):
+        source = (repo / name).read_text(encoding="utf-8-sig")
+        if "vllm." not in source:
+            continue
+        tree = ast.parse(source, filename=name)
+        guards = _version_guard_ranges(tree, tag)
+        changed = added.get(name, set())
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.ImportFrom) and not node.level
+                    and (node.module or "").startswith("vllm.")):
+                continue
+            touched = not changed.isdisjoint(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+            if not touched and not name.startswith("vllm_ascend/"):
+                continue
+            active = _version_branch_for_line(guards, node.lineno)
+            for lane, root in (("main", main), ("release", release)):
+                if active and active != lane:
+                    continue
+                if not active and lane == "release" and not touched:
+                    continue  # Whole-tree check on main, release diff and release-only branches.
+                path = root.joinpath(*node.module.split("."))
+                src = module(path)
+                prefix = f"{name}:{node.lineno}: {lane} {node.module}"
+                if src is None:
+                    errors.append(f"{prefix}: module not found")
+                elif touched:
+                    for alias in node.names:
+                        symbol = alias.name
+                        if symbol == "*" or symbol in bindings(src):
+                            continue
+                        if src.name == "__init__.py" and module(path / symbol):
+                            continue
+                        errors.append(f"{prefix}: symbol {symbol!r} not found")
+    return {"violations": errors, "detail": f"Tag import scan: {len(errors)} issue(s)"}
 
 
 def _load_base_broken_imports() -> set[str]:
@@ -2191,7 +2312,8 @@ def run_check(ascend_path: str | Path, release_tag: str,
               vllm_path: str | Path | None = None,
               vllm_release_path: str | Path | None = None,
               artifact_dir: str | Path | None = None,
-              statics: bool = True) -> dict:
+              statics: bool = True, *, release_upgrade: bool = False,
+              verified_commit: str = "") -> dict:
     """Run pre-CI checks on the vllm-ascend working tree.
 
     Returns a dict with 'all_passed' (bool) and 'checks' (list of check results).
@@ -2224,10 +2346,13 @@ def run_check(ascend_path: str | Path, release_tag: str,
         added_lines = _get_added_lines(repo)
         versions = _check_version_strings(added_lines, release_tag)
         temps = _check_temp_files(repo)
-        imports = (_check_broken_imports(
-            repo, vllm_path, vllm_release_path,
-            scan_all=_full_import_scan_enabled())
-            if vllm_path else {"violations": []})
+        if release_upgrade and vllm_path:
+            imports = _check_tag_imports(repo, vllm_path, vllm_release_path, release_tag)
+        else:
+            imports = (_check_broken_imports(
+                repo, vllm_path, vllm_release_path,
+                scan_all=_full_import_scan_enabled())
+                if vllm_path else {"violations": []})
     except subprocess.CalledProcessError as exc:
         return {
             "all_passed": False,
@@ -2405,8 +2530,10 @@ def run_check(ascend_path: str | Path, release_tag: str,
         with ThreadPoolExecutor(max_workers=2) as pool:
             fut_mypy = pool.submit(_check_mypy, repo, vllm_path,
                                    vllm_release_path,
-                                   release_tag=release_tag)
-            fut_ut = pool.submit(_check_ut, repo, vllm_path)
+                                   release_tag=release_tag, **({"tag_lint": True} if release_upgrade else {}))
+            ut_options = (dict(vllm_release_path=vllm_release_path, release_tag=release_tag,
+                               release_upgrade=True, verified_commit=verified_commit) if release_upgrade else {})
+            fut_ut = pool.submit(_check_ut, repo, vllm_path, **ut_options)
             mypy = fut_mypy.result()
             ut = fut_ut.result()
         mypy_ok = len(mypy["violations"]) == 0 or mypy.get("skipped", False)

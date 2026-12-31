@@ -36,7 +36,7 @@ from pathlib import Path
 
 from main2main_flow.scripts.utils.utils import (
     UT_ARGUMENTS_SUFFIX, UT_LANE_SUFFIX, WORKSPACE_DIR, run_git,
-    pip_install_with_fallback,
+    link_source_dir, pip_install_with_fallback,
     ts_print,
 )
 
@@ -1444,15 +1444,6 @@ def _run_batch_process(cmd: list[str], *, cwd: str, env: dict,
     return code, timed_out, "".join(parts)
 
 
-def _link_ut_dir(source: Path, link: Path) -> None:
-    if os.name == "nt":
-        # A junction does not require the Windows symlink privilege.
-        import _winapi
-        _winapi.CreateJunction(str(source), str(link))
-    else:
-        link.symlink_to(source, target_is_directory=True)
-
-
 def _tag_ut_package(job: dict) -> Path:
     """Expose only the selected vllm package, including in spawned interpreters."""
     tree = Path(job["vllm_tree"]).resolve()
@@ -1462,7 +1453,7 @@ def _tag_ut_package(job: dict) -> Path:
     view = root / "vllm"
     tag = job["vllm_version"]
     if not tag or (package / "_version.py").exists() or not (package / "version.py").exists():
-        _link_ut_dir(package, view)
+        link_source_dir(package, view)
         return root
 
     # An unbuilt release worktree lacks setuptools-scm metadata. Publish the
@@ -1482,7 +1473,7 @@ def _tag_ut_package(job: dict) -> Path:
             continue
         dest = view / entry.name
         if entry.is_dir():
-            _link_ut_dir(entry, dest)
+            link_source_dir(entry, dest)
         elif os.name == "nt":
             os.link(entry, dest)
         else:

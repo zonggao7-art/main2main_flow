@@ -70,7 +70,7 @@ from main2main_flow.scripts.utils.utils import (
     PRE_CI_TREE_EVENTS_FILE,
     EACH_STEP_SUMMARY_FILE, EACH_STEP_TARGET_PATCH_FILE, EACH_STEP_CODE_STRUCTURE_GUIDE_FILE, ADAPTER_QA_FILE,
     FINAL_CODE_STRUCTURE_GUIDE_FILE, GENERATED_ARTIFACT_DIRS, run_git,
-    run_git_bytes, quarantine_untracked, untracked_paths,
+    run_git_bytes, quarantine_untracked, tag_test_pythonpath, untracked_paths,
     exclude_generated_artifacts, ts_print,
     GATE_E2E_RESULT_FILE, GATE_E2E_INHERITED_FILE, GATE_STATUS_FILE, FINAL_STATUS_FILE, INTERFACE_RUN_DIR,
     TEST_ARTIFACT_QUARANTINE_FILE, GATE_E2E_CRASH_FILE,
@@ -2597,8 +2597,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         if source and self._pinned_main_available(source, self.state.release_plan["base_commit"]):
             self.state.vllm_path = str(source)
             ts_print("[release] testing with the installed, pinned main checkout")
-        for key, value in (("PYTHONPATH", os.pathsep.join((self.state.vllm_ascend_path, self.state.vllm_path,
-                                                           os.getenv("PYTHONPATH", ""))).rstrip(os.pathsep)),
+        path = tag_test_pythonpath(self._release_stack, self.state.vllm_ascend_path,
+                                   self.state.vllm_path, os.getenv("PYTHONPATH", ""))
+        for key, value in (("PYTHONPATH", path),
                            ("VLLM_VERSION", None), ("PYTHONDONTWRITEBYTECODE", "1")):
             if key in os.environ:
                 self._release_stack.callback(os.environ.__setitem__, key, os.environ[key])
@@ -4217,10 +4218,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
         saved_pythonpath = os.environ.get("PYTHONPATH", "")
         saved_vllm_version = os.environ.get("VLLM_VERSION", "")
-        separator = os.pathsep if self.state.release_validation else ":"
-        os.environ["PYTHONPATH"] = (
-            f"{release_path}{separator}{saved_pythonpath}" if saved_pythonpath
-            else release_path)
+        if self.state.release_validation:
+            os.environ["PYTHONPATH"] = tag_test_pythonpath(
+                self._release_stack, self.state.vllm_ascend_path, release_path, saved_pythonpath)
+        else:
+            os.environ["PYTHONPATH"] = (
+                f"{release_path}:{saved_pythonpath}" if saved_pythonpath else release_path)
         # vllm_version_is reads VLLM_VERSION first (vllm_ascend/utils.py);
         # without it the engine would import the release tree but still
         # report the installed main version, so every version guard would
@@ -4836,6 +4839,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 ascend_path, self.state.release_tag, vllm_path=vllm_path,
                 vllm_release_path=self._release_gate_path(),
                 artifact_dir=step_dir,
+                **({"release_upgrade": True, "verified_commit": release["release_commit"]} if release else {}),
                 statics=_pre_ci_statics_enabled())
             pre_ci_passed = check_result["all_passed"]
             # Durability check: every check is supposed to be read-only apart

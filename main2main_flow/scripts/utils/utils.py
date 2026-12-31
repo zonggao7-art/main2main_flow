@@ -4,9 +4,31 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+def link_source_dir(source: Path, link: Path) -> None:
+    if os.name == "nt":
+        # A junction does not require Windows symlink privileges.
+        import _winapi
+        _winapi.CreateJunction(str(source), str(link))
+    else:
+        link.symlink_to(source, target_is_directory=True)
+
+
+def tag_test_pythonpath(stack: ExitStack, plugin: str | Path, tree: str | Path,
+                        existing: str) -> str:
+    """Expose vllm alone so upstream tools and examples cannot mask Ascend's."""
+    root, ascend = Path(tree).resolve(), Path(plugin).resolve()
+    view = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="m2m-tag-")))
+    link_source_dir(root / "vllm", view / "vllm")
+    keep = [p for p in existing.split(os.pathsep)
+            if p and Path(p).resolve() not in (root, ascend)]
+    return os.pathsep.join([str(ascend), str(view), *keep])
 
 
 def ts_print(*args, **kwargs) -> None:
